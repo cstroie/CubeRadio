@@ -26,6 +26,7 @@
             <ul dir="rtl">
               <li><a href="/" aria-current="page">Player</a></li>
               <li><a href="/playlist">Playlist</a></li>
+              <li><a href="/integrations">Integrations</a></li>
               <li><a href="/wifi">Wifi</a></li>
               <li><a href="/config">Configuration</a></li>
               <li><a href="/about">About</a></li>
@@ -113,13 +114,50 @@
           <button id="play-instant-btn" onclick="playInstantStream()">▶&nbsp;Instant&nbsp;play</button>
         </div>
       </article>
+      <article id="aa-box">
+        <hgroup>
+          <h3>Network stations</h3>
+          <p id="last-station"></p>
+        </hgroup>
+        <p id="aa-nokey" hidden>Set your listen key on the <a href="/integrations">Integrations</a> page.</p>
+        <div id="aa-controls">
+          <div role="group">
+            <select id="aa-network" aria-label="Network"></select>
+            <select id="aa-bitrate" aria-label="Bitrate"></select>
+          </div>
+          <select id="aa-channel" aria-label="Channel"></select>
+          <div role="group">
+            <button id="aa-play">▶&nbsp;Play</button>
+            <button id="aa-bookmark" class="secondary">★&nbsp;Bookmark</button>
+          </div>
+        </div>
+      </article>
+      <article id="rb-box">
+        <hgroup>
+          <h3>Radio Browser</h3>
+        </hgroup>
+        <div role="group">
+          <input type="text" id="rb-name" placeholder="Name" />
+          <input type="text" id="rb-tag" placeholder="Tag (jazz, rock...)" />
+          <input type="text" id="rb-country" placeholder="Country code (RO)" maxlength="2" />
+          <button id="rb-search-btn">Search</button>
+        </div>
+        <label><input type="checkbox" id="rb-http-only" checked /> HTTP streams only (HTTPS may not play on the radio)</label>
+        <select id="rb-result" aria-label="Results"></select>
+        <div role="group">
+          <button id="rb-play">▶&nbsp;Play</button>
+          <button id="rb-bookmark" class="secondary">★&nbsp;Bookmark</button>
+        </div>
+      </article>
     </main>
     <script src="scripts.js"></script>
+    <script src="integrations.js"></script>
     <script>
       // Initialize the main page when DOM is loaded
       document.addEventListener("DOMContentLoaded", function () {
         initTheme();    // Initialize theme settings
         initMainPage(); // Initialize main page functionality
+        initIntegrationsPlayer();
       });
     </script>
   </body>

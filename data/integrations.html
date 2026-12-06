@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en-US" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <title>CubeRadio - Integrations</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Oxanium:wght@500&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="pico.min.css" />
+    <link rel="stylesheet" href="styles.css" />
+    <link rel="icon" href="favicon.ico" type="image/x-icon" />
+  </head>
+  <body class="container">
+    <nav>
+      <ul>
+        <li>
+          <img src="logo.png" alt="Logo" class="nav-logo" />
+          <strong class="nav-text"><span class="cube">Cube</span><span class="radio">Radio</span></strong>
+        </li>
+      </ul>
+      <ul>
+        <li>
+          <details class="dropdown">
+            <summary>Integrations</summary>
+            <ul dir="rtl">
+              <li><a href="/">Player</a></li>
+              <li><a href="/playlist">Playlist</a></li>
+              <li><a href="/integrations" aria-current="page">Integrations</a></li>
+              <li><a href="/wifi">Wifi</a></li>
+              <li><a href="/config">Configuration</a></li>
+              <li><a href="/about">About</a></li>
+            </ul>
+          </details>
+        </li>
+        <li>
+          <button id="theme-toggle" class="outline" aria-label="Toggle theme"
+                  onclick="toggleTheme()">◐</button>
+        </li>
+      </ul>
+    </nav>
+    <main>
+      <article>
+        <hgroup>
+          <h2>AudioAddict network</h2>
+          <p>RadioTunes, JazzRadio, ZenRadio, RockRadio and DI.FM share one premium listen key.</p>
+        </hgroup>
+        <label for="aa-key">Listen key</label>
+        <input type="password" id="aa-key" autocomplete="off" placeholder="Your listen key" />
+        <label><input type="checkbox" id="aa-key-show" /> Show key</label>
+        <small>Stored only in this browser (localStorage). It is sent to the radio embedded in the stream URL.</small>
+        <footer>
+          <div role="group">
+            <button id="aa-key-save">Save</button>
+            <button id="aa-key-test" class="secondary">Test API</button>
+            <button id="aa-key-clear" class="secondary outline">Clear</button>
+          </div>
+        </footer>
+      </article>
+      <article>
+        <hgroup>
+          <h2>Radio Browser</h2>
+          <p>Community station directory (radio-browser.info). No key needed; search from the Player page.</p>
+        </hgroup>
+      </article>
+    </main>
+    <script src="scripts.js"></script>
+    <script src="integrations.js"></script>
+    <script>
+      document.addEventListener("DOMContentLoaded", function () {
+        initTheme();
+        initIntegrationsPage();
+      });
+    </script>
+  </body>
+</html>

@@ -1183,7 +1183,7 @@ void handlePostStreams() {
     return;
   }
   // Parse the JSON data
-  DynamicJsonDocument doc(4096);
+  DynamicJsonDocument doc(6144);
   DeserializationError error = deserializeJson(doc, jsonData);
   // Check for JSON parsing errors
   if (error) {
@@ -2011,6 +2011,8 @@ void setupWebServer() {
   server.serveStatic("/wifi", SPIFFS, "/wifi.html");
   server.serveStatic("/config", SPIFFS, "/config.html");
   server.serveStatic("/about", SPIFFS, "/about.html");
+  server.serveStatic("/integrations", SPIFFS, "/integrations.html");
+  server.serveStatic("/integrations.js", SPIFFS, "/integrations.js");
   server.serveStatic("/styles.css", SPIFFS, "/styles.css");
   server.serveStatic("/scripts.js", SPIFFS, "/scripts.js");
   server.serveStatic("/pico.min.css", SPIFFS, "/pico.min.css");
