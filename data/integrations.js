@@ -38,24 +38,11 @@ function buildAAUrl(network, channelKey, bitrate, listenKey) {
   return `http://${AA_PREM_SERVER}.${n.host}:80/${channelKey}${b.suffix}?${listenKey}`;
 }
 
-/** Fetch JSON directly, falling back to a public CORS proxy. */
-async function fetchJsonCors(url) {
-  try {
-    const r = await fetch(url);
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return await r.json();
-  } catch (e) {
-    const r = await fetch("https://api.allorigins.win/raw?url=" + encodeURIComponent(url));
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    return await r.json();
-  }
-}
-
 async function loadAAChannels(network) {
   const cacheKey = "aa_channels_" + network;
   const cached = sessionStorage.getItem(cacheKey);
   if (cached) return JSON.parse(cached);
-  const data = await fetchJsonCors(`${AA_API}${network}/channels`);
+  const data = await (await fetchWithCors(`${AA_API}${network}/channels`)).json();
   const list = data
     .map((c) => ({
       key: c.key,
@@ -147,9 +134,9 @@ async function bookmarkStation(s) {
     const res = await w.json();
     if (res.status !== "success") throw new Error(res.message || "Save failed");
     if (typeof loadStreams === "function") loadStreams();
-    showModal("Bookmark", `Added "${escapeHtml(s.name)}" to the playlist.`);
+    showToast(`Added "${s.name}" to the playlist`);
   } catch (e) {
-    showModal("Bookmark error", escapeHtml(e.message));
+    showModal("Bookmark error", e.message);
   }
 }
 
@@ -164,7 +151,7 @@ function currentAAStation() {
   if (!ch) return null;
   return {
     source: "aa", network, channel: ch.key, bitrate,
-    name: `${AA_NETWORKS[network].label}: ${ch.name} (${AA_BITRATES[bitrate].label.split(" ")[0]})`,
+    name: `${AA_NETWORKS[network].label}: ${ch.name} (${AA_BITRATES[bitrate].label.replace(" kbps", "k")})`,
     url: buildAAUrl(network, ch.key, bitrate, getAAKey()),
     art: aaArtUrl(ch.art),
   };
@@ -183,6 +170,18 @@ async function onAANetworkChange(selectChannel) {
   }
 }
 
+function renderRBList() {
+  const q = $("rb-filter").value.trim().toLowerCase();
+  const items = rbResults
+    .map((s, i) => ({ s, i }))
+    .filter(({ s }) => !q || (s.name + " " + (s.tags || "")).toLowerCase().includes(q));
+  $("rb-result").innerHTML = items.length
+    ? items.map(({ s, i }) =>
+        `<option value="${i}">${escapeHtml(s.name.trim())} [${escapeHtml(s.codec)} ${s.bitrate || "?"}k ${escapeHtml(s.countrycode || "")}]</option>`).join("")
+    : "<option value=''>No results</option>";
+  if (items.length) $("rb-result").selectedIndex = 0;
+}
+
 async function runRBSearch() {
   const btn = $("rb-search-btn");
   btn.setAttribute("aria-busy", "true");
@@ -193,12 +192,10 @@ async function runRBSearch() {
       tag: $("rb-tag").value.trim(),
       httpOnly: $("rb-http-only").checked,
     });
-    $("rb-result").innerHTML = rbResults.length
-      ? rbResults.map((s, i) =>
-          `<option value="${i}">${escapeHtml(s.name.trim())} [${escapeHtml(s.codec)} ${s.bitrate || "?"}k ${escapeHtml(s.countrycode || "")}]</option>`).join("")
-      : "<option value=''>No results</option>";
+    $("rb-filter").value = "";
+    renderRBList();
   } catch (e) {
-    showModal("Radio Browser error", escapeHtml(e.message));
+    showModal("Radio Browser error", e.message);
   } finally {
     btn.removeAttribute("aria-busy");
   }
@@ -239,6 +236,9 @@ async function initIntegrationsPlayer() {
   $("aa-bookmark").onclick = () => bookmarkStation(currentAAStation());
 
   $("rb-search-btn").onclick = runRBSearch;
+  ["rb-name", "rb-tag", "rb-country"].forEach((id) =>
+    $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") runRBSearch(); }));
+  $("rb-filter").addEventListener("input", renderRBList);
   $("rb-play").onclick = () => {
     const s = currentRBStation();
     if (!s) return;
@@ -267,9 +267,24 @@ function initIntegrationsPage() {
       const list = await loadAAChannels("radiotunes");
       showModal("API check", `Channel list reachable (${list.length} channels). The key itself is only validated when a stream plays.`);
     } catch (e) {
-      showModal("API check failed", escapeHtml(e.message));
+      showModal("API check failed", e.message);
     } finally {
       btn.removeAttribute("aria-busy");
     }
   };
+}
+
+/** Called from the WebSocket status handler: highlight the active card and show bitrate/title. */
+function onIntegrationStatus(status) {
+  const last = getLastStation();
+  const active = !!(last && status.playing && status.streamURL === last.url);
+  [["aa", "aa-box"], ["rb", "rb-box"]].forEach(([src, box]) => {
+    const isActive = active && last.source === src;
+    const b = $(box), n = $(src + "-now");
+    if (!b || !n) return;
+    b.classList.toggle("station-active", isActive);
+    n.textContent = isActive
+      ? [status.streamTitle, status.bitrate ? status.bitrate + " kbps" : ""].filter(Boolean).join(" · ")
+      : "";
+  });
 }

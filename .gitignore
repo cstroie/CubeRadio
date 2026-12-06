@@ -4,3 +4,7 @@
 .vscode/launch.json
 .vscode/ipch
 .aider*
+
+# Local device data (secrets): copy from the *.example files
+data/wifi.json
+data/playlist.json

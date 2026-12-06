@@ -2013,6 +2013,11 @@ void setupWebServer() {
   server.serveStatic("/about", SPIFFS, "/about.html");
   server.serveStatic("/integrations", SPIFFS, "/integrations.html");
   server.serveStatic("/integrations.js", SPIFFS, "/integrations.js");
+  server.serveStatic("/player.js", SPIFFS, "/player.js");
+  server.serveStatic("/playlist.js", SPIFFS, "/playlist.js");
+  server.serveStatic("/wifi.js", SPIFFS, "/wifi.js");
+  server.serveStatic("/config.js", SPIFFS, "/config.js");
+  server.serveStatic("/oxanium.woff2", SPIFFS, "/oxanium.woff2");
   server.serveStatic("/styles.css", SPIFFS, "/styles.css");
   server.serveStatic("/scripts.js", SPIFFS, "/scripts.js");
   server.serveStatic("/pico.min.css", SPIFFS, "/pico.min.css");

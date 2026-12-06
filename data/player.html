@@ -4,41 +4,12 @@
     <meta charset="UTF-8" />
     <title>CubeRadio</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Oxanium:wght@500&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="pico.min.css" />
     <link rel="stylesheet" href="styles.css" />
     <link rel="icon" href="favicon.ico" type="image/x-icon" />
   </head>
   <body class="container">
-    <nav>
-      <ul>
-        <li>
-          <img src="logo.png" alt="Logo" class="nav-logo" />
-          <strong class="nav-text"><span class="cube">Cube</span><span class="radio">Radio</span></strong>
-        </li>
-      </ul>
-      <ul>
-        <li>
-          <details class="dropdown">
-            <summary>Player</summary>
-            <ul dir="rtl">
-              <li><a href="/" aria-current="page">Player</a></li>
-              <li><a href="/playlist">Playlist</a></li>
-              <li><a href="/integrations">Integrations</a></li>
-              <li><a href="/wifi">Wifi</a></li>
-              <li><a href="/config">Configuration</a></li>
-              <li><a href="/about">About</a></li>
-            </ul>
-          </details>
-        </li>
-        <li>
-          <button id="theme-toggle" class="outline" aria-label="Toggle theme" 
-                  onclick="toggleTheme()">◐</button>
-        </li>
-      </ul>
-    </nav>
+    <nav id="site-nav"></nav>
     <header>
       <article>
         <hgroup>
@@ -120,6 +91,7 @@
           <p id="last-station"></p>
         </hgroup>
         <p id="aa-nokey" hidden>Set your listen key on the <a href="/integrations">Integrations</a> page.</p>
+        <small id="aa-now" class="now-playing"></small>
         <div id="aa-controls">
           <div role="group">
             <select id="aa-network" aria-label="Network"></select>
@@ -143,7 +115,9 @@
           <button id="rb-search-btn">Search</button>
         </div>
         <label><input type="checkbox" id="rb-http-only" checked /> HTTP streams only (HTTPS may not play on the radio)</label>
-        <select id="rb-result" aria-label="Results"></select>
+        <input type="search" id="rb-filter" placeholder="Filter results..." aria-label="Filter results" />
+        <select id="rb-result" aria-label="Results" size="6"></select>
+        <small id="rb-now" class="now-playing"></small>
         <div role="group">
           <button id="rb-play">▶&nbsp;Play</button>
           <button id="rb-bookmark" class="secondary">★&nbsp;Bookmark</button>
@@ -151,6 +125,7 @@
       </article>
     </main>
     <script src="scripts.js"></script>
+    <script src="player.js"></script>
     <script src="integrations.js"></script>
     <script>
       // Initialize the main page when DOM is loaded
