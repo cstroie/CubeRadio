@@ -2008,8 +2008,9 @@ void setupWebServer() {
   server.on("/w", HTTP_POST, handleSimpleWebPage);
   server.serveStatic("/", SPIFFS, "/player.html");
   server.serveStatic("/playlist", SPIFFS, "/playlist.html");
-  server.serveStatic("/wifi", SPIFFS, "/wifi.html");
-  server.serveStatic("/config", SPIFFS, "/config.html");
+  server.serveStatic("/settings", SPIFFS, "/settings.html");
+  server.serveStatic("/wifi", SPIFFS, "/settings.html");   // legacy URLs
+  server.serveStatic("/config", SPIFFS, "/settings.html");
   server.serveStatic("/about", SPIFFS, "/about.html");
   server.serveStatic("/integrations", SPIFFS, "/integrations.html");
   server.serveStatic("/integrations.js", SPIFFS, "/integrations.js");

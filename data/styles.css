@@ -381,3 +381,55 @@ article.station-active {
     font-size: 0.85em;
     opacity: 0.8;
 }
+
+/* Navigation: top links on wide screens, bottom tab bar on phones */
+#site-nav .nav-links {
+    display: flex;
+    gap: 0.25rem;
+    margin: 0;
+    padding: 0;
+}
+#site-nav .nav-links li {
+    padding: 0;
+    list-style: none;
+}
+#site-nav .nav-links a {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.4rem 0.7rem;
+    border-radius: var(--pico-border-radius, 4px);
+    text-decoration: none;
+}
+#site-nav .nav-links a[aria-current="page"] {
+    color: var(--pico-primary);
+    background: var(--pico-secondary-focus, rgba(128, 128, 128, 0.15));
+}
+@media (max-width: 767px) {
+    body.container {
+        padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+    }
+    #site-nav .nav-links {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 900;
+        justify-content: space-around;
+        gap: 0;
+        background: var(--pico-background-color);
+        border-top: 1px solid var(--pico-muted-border-color);
+        padding-bottom: env(safe-area-inset-bottom);
+    }
+    #site-nav .nav-links li {
+        flex: 1;
+    }
+    #site-nav .nav-links a {
+        flex-direction: column;
+        gap: 0.1rem;
+        padding: 0.45rem 0.1rem;
+        font-size: 0.7rem;
+        border-radius: 0;
+        text-align: center;
+    }
+}

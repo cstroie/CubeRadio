@@ -580,20 +580,26 @@ function showToast(message, ms = 3000) {
 
 // ---- Shared navigation ----------------------------------------------------
 const NAV_PAGES = [
-  ["/", "Player"],
-  ["/playlist", "Playlist"],
-  ["/integrations", "Integrations"],
-  ["/wifi", "Wifi"],
-  ["/config", "Configuration"],
-  ["/about", "About"],
+  ["/", "Player", '<path d="M8 5v14l11-7z"/>'],
+  ["/playlist", "Playlist", '<path d="M4 6h16v2H4zM4 11h16v2H4zM4 16h10v2H4z"/>'],
+  ["/integrations", "Sources", '<path d="M12 3a9 9 0 100 18 9 9 0 000-18zm0 2c1.2 1.4 2 3.4 2.3 5.5H9.7C10 8.4 10.8 6.4 12 5zM5.3 11a7 7 0 013.4-5 12 12 0 00-1 5zm0 2h2.4a12 12 0 001 5 7 7 0 01-3.4-5zm4.4 0h4.6c-.3 2.1-1.1 4.1-2.3 5.5-1.2-1.4-2-3.4-2.3-5.5zm6.6 0h2.4a7 7 0 01-3.4 5 12 12 0 001-5zm2.4-2h-2.4a12 12 0 00-1-5 7 7 0 013.4 5z"/>'],
+  ["/settings", "Settings", '<path d="M19.4 13a7.5 7.5 0 000-2l2-1.6-2-3.4-2.4 1a7.6 7.6 0 00-1.7-1L15 3.4h-4l-.4 2.6a7.6 7.6 0 00-1.7 1l-2.4-1-2 3.4 2 1.6a7.5 7.5 0 000 2l-2 1.6 2 3.4 2.4-1a7.600 7.600 0 001.700 1l.4 2.600h4l.4-2.600a7.600 7.600 0 001.700-1l2.400 1 2-3.400zM13 15.500a3.500 3.500 0 110-7 3.500 3.500 0 010 7z" />'],
+  ["/about", "About", '<path d="M12 3a9 9 0 100 18 9 9 0 000-18zm1 14h-2v-6h2zm0-8h-2V7h2z"/>'],
 ];
+// Old URLs that now point to the Settings page
+const NAV_ALIASES = { "/wifi": "/settings", "/config": "/settings" };
 
 /** Render the navigation bar into <nav id="site-nav">. */
 function renderNav() {
   const nav = $("site-nav");
   if (!nav) return;
-  const path = location.pathname.replace(/\/+$/, "") || "/";
-  const cur = NAV_PAGES.find(([p]) => p === path || p + ".html" === path) || NAV_PAGES[0];
+  let path = location.pathname.replace(/\/+$/, "").replace(/\.html$/, "") || "/";
+  if (path === "/player") path = "/";
+  path = NAV_ALIASES[path] || path;
+  const links = NAV_PAGES.map(([p, label, icon]) =>
+    `<li><a href="${p}"${p === path ? ' aria-current="page"' : ""}>` +
+    `<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">${icon}</svg>` +
+    `<span>${label}</span></a></li>`).join("");
   nav.innerHTML = `
     <ul>
       <li>
@@ -601,15 +607,8 @@ function renderNav() {
         <strong class="nav-text"><span class="cube">Cube</span><span class="radio">Radio</span></strong>
       </li>
     </ul>
+    <ul class="nav-links" aria-label="Main">${links}</ul>
     <ul>
-      <li>
-        <details class="dropdown">
-          <summary>${cur[1]}</summary>
-          <ul dir="rtl">
-            ${NAV_PAGES.map(([p, l]) => `<li><a href="${p}"${p === cur[0] ? ' aria-current="page"' : ""}>${l}</a></li>`).join("")}
-          </ul>
-        </details>
-      </li>
       <li>
         <button id="theme-toggle" class="outline" aria-label="Toggle theme" onclick="toggleTheme()">◐</button>
       </li>
