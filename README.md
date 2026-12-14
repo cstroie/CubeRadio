@@ -71,6 +71,7 @@ CubeRadio is an open-source internet radio player built on the ESP32 platform. I
    pio run -t uploadfs
    ```
    `uploadfs` stores the web assets gzipped (see `tools/gzip_data.py`); edit the uncompressed files in `data/`.
+   `uploadfs` also erases the configuration, WiFi credentials and playlist stored on the device; back them up first (see CLAUDE.md).
 
 2. If no configured network is reachable, the device starts an open access point named `CubeRadio`; connect to it and open the IP shown on the display. Once on your network it is reachable at `http://cuberadio.local/`
 
@@ -130,10 +131,11 @@ Once connected to WiFi, access the web interface by navigating to the ESP32's IP
 ├── data/                 # SPIFFS content (pio run -t uploadfs)
 │   ├── player.html       # Main control interface
 │   ├── playlist.html     # Playlist management
-│   ├── wifi.html         # WiFi configuration
-│   ├── config.html       # Hardware configuration
+│   ├── settings.html     # WiFi and hardware configuration
+│   ├── integrations.html # AudioAddict and Radio Browser search
 │   ├── about.html        # About page
 │   ├── scripts.js        # Shared JavaScript
+│   ├── player.js, playlist.js, wifi.js, config.js, integrations.js  # Per-page scripts
 │   ├── styles.css        # Shared styles
 │   ├── pico.min.css      # PicoCSS framework
 │   ├── cd.svg            # Logo and favicon
@@ -171,6 +173,7 @@ This project is licensed under the GNU General Public License v3.0 - see the [LI
 - `streamIcyURL` removed from the status JSON
 - `/api/proxy` accepts GET and plain `http://` URLs only
 - Web assets are stored gzipped in SPIFFS and cached by the browser
+- Platform pinned to `espressif32@6.12.0` (Arduino core 3.x crashes on stream redirects); `uploadfs` builds a SPIFFS image
 - WiFi-save and config-import bodies are spooled to SPIFFS instead of RAM
 - Removed ArduinoOTA support
 - `data/wifi.json` is no longer tracked; use `data/wifi.json.example`

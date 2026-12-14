@@ -40,8 +40,20 @@ pio run -t uploadfs     # Upload data/ to SPIFFS
 `uploadfs` builds the image from a staged copy of `data/` (`tools/gzip_data.py`,
 a `pre:` extra script): `.html`, `.css`, `.js` and `.svg` are stored gzipped only
 and served with `Content-Encoding: gzip`; JSON data files are copied unchanged.
-Edit the uncompressed files in `data/`. Browsers cache `scripts.js` and
+Edit the uncompressed files in `data/`. Browsers cache the scripts and
 `styles.css` for an hour, so reload hard after an `uploadfs`.
+
+`uploadfs` replaces the whole partition, including `config.json`, `wifi.json`,
+`player.json` and the playlist stored on the device. To keep them, dump the
+partition first (`esptool.py read_flash 0x310000 0xE0000 spiffs.bin`, then
+unpack with `mkspiffs -u`) and put the files back into `data/` for the upload.
+
+Toolchain notes:
+- `platformio.ini` pins `platform = espressif32@6.12.0` (Arduino core 2.0.17).
+  The unpinned platform resolves to core 3.x, where the firmware panics on the
+  first stream redirect (double exception on core 0).
+- `board_build.filesystem = spiffs` is required: PlatformIO defaults to
+  LittleFS, and the firmware would format away a LittleFS image on boot.
 
 ### Touch buttons (DISABLE_TOUCH)
 
@@ -82,15 +94,17 @@ src/
 data/             SPIFFS filesystem (upload with `pio run -t uploadfs`)
   player.html     Main player UI
   playlist.html   Playlist manager
-  wifi.html       WiFi credentials setup
-  config.html     Hardware pin configuration
+  settings.html   WiFi and hardware configuration (/wifi and /config redirect here)
+  integrations.html  AudioAddict and Radio Browser station search
   about.html      About / help page
-  scripts.js      All client-side logic (~3400 lines, shared across pages)
+  scripts.js      Shared client-side logic (nav, JSON Lines helpers, M3U/PLS conversion)
+  player.js, playlist.js, wifi.js, config.js, integrations.js   Per-page logic
+  oxanium.woff2   Self-hosted font
   styles.css      Custom styles extending PicoCSS
   pico.min.css    PicoCSS v2 framework
   playlist.jsonl  Default radio stations (JSON Lines, one station per line)
   wifi.json       Stored WiFi credentials (up to 5 networks; git-ignored, see wifi.json.example)
-  cd.svg          Logo and favicon
+  cd.svg          Logo and favicon (favicon.ico and logo.png are also served)
 ```
 
 ---
@@ -222,7 +236,8 @@ The playlist is written to `/playlist.tmp`, validated line by line, then swapped
 | GET | `/api/proxy` | Proxy remote playlists / cover art (plain HTTP only; HTTPS is refused to save heap) |
 | GET/POST | `/w` | Simple fallback HTML interface (sent in chunks) |
 
-Static assets served from SPIFFS via `server.serveStatic()`.
+Static assets are served from SPIFFS by `serveAsset()` in main.cpp, which sends
+`<file>.gz` when it exists (`serveStatic()` of core 2.x does not fall back to `.gz`).
 
 ---
 

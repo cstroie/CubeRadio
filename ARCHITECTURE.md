@@ -216,9 +216,11 @@ Up to three capacitive touch buttons (play, next, prev), all optional (pin = -1 
 | `GET /api/proxy` | `HTTPClient` fetch, plain HTTP only | proxy for CORS |
 | `GET/POST /w` | `handleSimpleWebPage()` | fallback control UI, sent in chunks |
 
-Static assets are served from SPIFFS via `server.serveStatic()`. They are stored gzipped
-(`tools/gzip_data.py` builds the image) and sent with `Content-Encoding: gzip`;
-`scripts.js`/`styles.css` are cached for an hour, PicoCSS and the logo for 30 days.
+Static assets are served from SPIFFS by `serveAsset()`, which prefers `<file>.gz`
+(`serveStatic()` of Arduino core 2.x would 404 on gzip-only files). They are stored
+gzipped (`tools/gzip_data.py` builds the image) and sent with `Content-Encoding: gzip`
+(added by `streamFile()`); the scripts and `styles.css` are cached for an hour,
+PicoCSS, the font and the logo for 30 days.
 
 **WebSocket (port 81):**
 - `webSocketEvent()` handles connect/disconnect/text
