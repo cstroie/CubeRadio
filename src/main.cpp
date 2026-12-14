@@ -2112,8 +2112,8 @@ bool initSPIFFS() {
  * @brief Serve a SPIFFS asset, preferring its gzipped copy
  * @details The WebServer::serveStatic() of Arduino core 2.x only serves a file
  * that exists under its exact name, so assets stored as "<file>.gz" by
- * tools/gzip_data.py would 404. This serves "<path>.gz" with
- * "Content-Encoding: gzip" when present, else "<path>" itself.
+ * tools/gzip_data.py would 404. This serves "<path>.gz" when present (streamFile()
+ * adds "Content-Encoding: gzip" itself for .gz files), else "<path>" itself.
  * @param uri URL to serve
  * @param fs Filesystem holding the asset
  * @param path File path without the ".gz" suffix
@@ -2138,7 +2138,6 @@ static void serveAsset(const char* uri, fs::FS& fs, const char* path, const char
     else if (lower.endsWith(".png")) type = "image/png";
     else if (lower.endsWith(".ico")) type = "image/x-icon";
     else if (lower.endsWith(".woff2")) type = "font/woff2";
-    if (gz) server.sendHeader("Content-Encoding", "gzip");
     if (cache) server.sendHeader("Cache-Control", cache);
     server.streamFile(file, type);
     file.close();
