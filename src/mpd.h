@@ -70,6 +70,7 @@ private:
   bool inCommandList = false;        ///< Flag indicating if we're in command list mode
   bool commandListOK = false;        ///< Flag indicating if we should send list_OK responses
   int commandListCount = 0;          ///< Number of commands in the current command list
+  bool commandFailed = false;        ///< Set when a command generates an error response
 
   // MPD idle state variables for efficient change notification
   bool inIdleMode = false;           ///< Flag indicating if we're in idle mode
@@ -78,6 +79,7 @@ private:
 
   // Asynchronous command handling buffer for non-blocking processing
   String commandBuffer = "";         ///< Buffer for accumulating incoming commands
+  bool discardingCommand = false;    ///< Discarding the rest of an oversized command line
   
   // Supported MPD commands list
   std::vector<std::string> supportedCommands;

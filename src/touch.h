@@ -39,11 +39,12 @@ class TouchButton {
 private:
   bool lastState;                       // Last stable state
   uint8_t pin;                          // Touch pin number
-  uint16_t threshold;                   // Touch threshold value
+  uint32_t threshold;                   // Touch threshold value
   volatile unsigned long lastPressTime; // Last state change time for debouncing
   volatile bool pressedFlag;            // Flag indicating button press detected
   unsigned long debounceTime;           // Configurable debounce time
   bool useInterrupt;                    // Flag to indicate if interrupt mode is used
+  bool valid = true;                    // False when the GPIO has no touch channel
 
 public:
   /**
@@ -53,7 +54,7 @@ public:
    * @param debounceMs The debounce time in milliseconds (default 100)
    * @param useInterrupt Whether to use interrupt mode (default false)
    */
-  TouchButton(uint8_t touchPin, uint16_t touchThreshold = 40, unsigned long debounceMs = 100, bool useInterrupt = false);
+  TouchButton(uint8_t touchPin, uint32_t touchThreshold = 40, unsigned long debounceMs = 100, bool useInterrupt = false);
 
   /**
    * @brief Handle touch button state
@@ -80,11 +81,11 @@ public:
   /**
    * @brief Get the current touch value
    * @return Current touch value
-   * 
+   *
    * This method reads the raw capacitance value from the touch pin.
-   * Lower values indicate stronger touch detection.
+   * Note: arduino-esp32 2.x values drop on touch; 3.x values rise.
    */
-  uint16_t getTouchValue();
+  uint32_t getTouchValue();
 
   /**
    * @brief Interrupt service routine for touch button

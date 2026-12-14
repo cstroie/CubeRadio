@@ -26,7 +26,7 @@ extern RotaryEncoder rotaryEncoder;
  * @brief Interrupt service routine for rotary encoder
  * Handles rotary encoder rotation events
  */
-void rotaryISR() {
+void IRAM_ATTR rotaryISR() {
   rotaryEncoder.handleRotation();
 }
 
@@ -34,7 +34,7 @@ void rotaryISR() {
  * @brief Interrupt service routine for rotary switch button
  * Handles rotary switch button press events
  */
-void rotarySwISR() {
+void IRAM_ATTR rotarySwISR() {
   rotaryEncoder.handleButtonPress();
 }
 
@@ -45,14 +45,20 @@ void rotarySwISR() {
  * and attaches interrupt handlers for rotation and button press events.
  */
 void setupRotaryEncoder() {
-  // Configure rotary encoder pins with internal pull-up resistors
-  pinMode(config.rotary_clk, INPUT_PULLUP);   // Enable internal pull-up resistor
-  pinMode(config.rotary_dt,  INPUT_PULLUP);   // Enable internal pull-up resistor
-  pinMode(config.rotary_sw,  INPUT_PULLUP);   // Enable internal pull-up resistor
-  // Attach interrupt handler for rotary encoder rotation
-  attachInterrupt(digitalPinToInterrupt(config.rotary_clk), rotaryISR, FALLING);
-  // Attach interrupt handler for rotary encoder button press
-  attachInterrupt(digitalPinToInterrupt(config.rotary_sw), rotarySwISR, FALLING);
+  // Rotation needs both CLK and DT; skip if either is unconfigured (-1)
+  if (config.rotary_clk >= 0 && config.rotary_dt >= 0) {
+    // Configure rotary encoder pins with internal pull-up resistors
+    pinMode(config.rotary_clk, INPUT_PULLUP);   // Enable internal pull-up resistor
+    pinMode(config.rotary_dt,  INPUT_PULLUP);   // Enable internal pull-up resistor
+    // Attach interrupt handler for rotary encoder rotation
+    attachInterrupt(digitalPinToInterrupt(config.rotary_clk), rotaryISR, FALLING);
+  }
+  // The switch is independent of the rotation pins
+  if (config.rotary_sw >= 0) {
+    pinMode(config.rotary_sw, INPUT_PULLUP);    // Enable internal pull-up resistor
+    // Attach interrupt handler for rotary encoder button press
+    attachInterrupt(digitalPinToInterrupt(config.rotary_sw), rotarySwISR, FALLING);
+  }
 }
 
 /**
@@ -68,10 +74,12 @@ void setupRotaryEncoder() {
  * Only processes events when CLK transitions from HIGH to LOW to avoid
  * double-counting.
  */
-void RotaryEncoder::handleRotation() {
+void IRAM_ATTR RotaryEncoder::handleRotation() {
   unsigned long currentTime = millis();
-  // Debounce rotary encoder (ignore if less than 100ms since last event)
-  if (currentTime - lastRotaryTime < 100) {
+  // Debounce the CLK contact (~5 ms covers mechanical bounce). A detented
+  // encoder produces one CLK edge per detent; 100 ms here capped rotation
+  // at ~10 detents/s and swallowed most steps of a quick spin.
+  if (currentTime - lastRotaryTime < 5) {
     return;
   }
   // Read data signal
@@ -100,7 +108,7 @@ void RotaryEncoder::handleRotation() {
  * function is triggered by an interrupt on the falling edge, so we only need
  * to implement debouncing based on time since last interrupt.
  */
-void RotaryEncoder::handleButtonPress() {
+void IRAM_ATTR RotaryEncoder::handleButtonPress() {
   unsigned long interruptTime = millis();
   // Debounce the button press (ignore if less than 100ms since last press)
   // This prevents multiple detections from a single physical button press
@@ -145,9 +153,11 @@ void RotaryEncoder::setPosition(int pos) {
  * @return true if button was pressed since last check, false otherwise
  */
 bool RotaryEncoder::wasButtonPressed() {
-  bool result = buttonPressedFlag;  // Store current flag state
+  // Read and clear the flag atomically: reading it before the critical
+  // section would lose a press if the ISR fired between read and clear
   noInterrupts();
-  buttonPressedFlag = false;        // Clear flag to prevent reprocessing
+  bool result = buttonPressedFlag;
+  buttonPressedFlag = false;
   interrupts();
   return result;                    // Return previous flag state
 }

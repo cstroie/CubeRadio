@@ -18,6 +18,7 @@
 
 #include "player.h"
 #include "playlist.h"
+#include <WiFi.h>
 #include "main.h"
 #include <ArduinoJson.h>
 #include <Audio.h>
@@ -101,12 +102,14 @@ void Player::setTone(int bass, int mid, int treble) {
  * @param url New stream URL
  */
 void Player::setStreamUrl(const char* url) {
+  taskENTER_CRITICAL(&spinlock);
   if (url) {
     strncpy(streamInfo.url, url, sizeof(streamInfo.url) - 1);
     streamInfo.url[sizeof(streamInfo.url) - 1] = '\0';
   } else {
     streamInfo.url[0] = '\0';
   }
+  taskEXIT_CRITICAL(&spinlock);
 }
 
 /**
@@ -114,12 +117,14 @@ void Player::setStreamUrl(const char* url) {
  * @param name New stream name
  */
 void Player::setStreamName(const char* name) {
+  taskENTER_CRITICAL(&spinlock);
   if (name) {
     strncpy(streamInfo.name, name, sizeof(streamInfo.name) - 1);
     streamInfo.name[sizeof(streamInfo.name) - 1] = '\0';
   } else {
     streamInfo.name[0] = '\0';
   }
+  taskEXIT_CRITICAL(&spinlock);
 }
 
 /**
@@ -127,25 +132,14 @@ void Player::setStreamName(const char* name) {
  * @param title New stream title
  */
 void Player::setStreamTitle(const char* title) {
+  taskENTER_CRITICAL(&spinlock);
   if (title) {
     strncpy(streamInfo.title, title, sizeof(streamInfo.title) - 1);
     streamInfo.title[sizeof(streamInfo.title) - 1] = '\0';
   } else {
     streamInfo.title[0] = '\0';
   }
-}
-
-/**
- * @brief Set stream ICY URL
- * @param icyUrl New stream ICY URL
- */
-void Player::setStreamIcyUrl(const char* icyUrl) {
-  if (icyUrl) {
-    strncpy(streamInfo.icyUrl, icyUrl, sizeof(streamInfo.icyUrl) - 1);
-    streamInfo.icyUrl[sizeof(streamInfo.icyUrl) - 1] = '\0';
-  } else {
-    streamInfo.icyUrl[0] = '\0';
-  }
+  taskEXIT_CRITICAL(&spinlock);
 }
 
 /**
@@ -153,24 +147,29 @@ void Player::setStreamIcyUrl(const char* icyUrl) {
  * @param iconUrl New stream icon URL
  */
 void Player::setStreamIconUrl(const char* iconUrl) {
+  taskENTER_CRITICAL(&spinlock);
   if (iconUrl) {
     strncpy(streamInfo.iconUrl, iconUrl, sizeof(streamInfo.iconUrl) - 1);
     streamInfo.iconUrl[sizeof(streamInfo.iconUrl) - 1] = '\0';
   } else {
     streamInfo.iconUrl[0] = '\0';
   }
+  taskEXIT_CRITICAL(&spinlock);
 }
 
 /**
  * @brief Clear all stream information
  */
 void Player::clearStreamInfo() {
+  // Take the spinlock like the setters do: core 0 callbacks may be writing
+  // (and core 1 snapshot readers reading) these fields concurrently
+  taskENTER_CRITICAL(&spinlock);
   streamInfo.url[0] = '\0';
   streamInfo.name[0] = '\0';
   streamInfo.title[0] = '\0';
-  streamInfo.icyUrl[0] = '\0';
   streamInfo.iconUrl[0] = '\0';
   streamInfo.bitrate = 0;
+  taskEXIT_CRITICAL(&spinlock);
 }
 
 /**
@@ -183,7 +182,7 @@ void Player::clearPlayerState() {
   playerState.bass = 0;
   playerState.mid = 0;
   playerState.treble = 0;
-  playerState.playlistIndex = 0;
+  playerState.playlistIndex = -1;
   playerState.lastSaveTime = 0;
   playerState.dirty = false;
   playerState.playStartTime = 0;
@@ -194,14 +193,17 @@ void Player::clearPlayerState() {
  * @brief Load player state from SPIFFS
  */
 void Player::loadPlayerState() {
-  DynamicJsonDocument doc(PLAYER_STATE_BUFFER_SIZE);  // Use predefined buffer size
+  JsonDocument doc;
   if (readJsonFile("/player.json", PLAYER_STATE_BUFFER_SIZE, doc)) {
     playerState.playing = doc["playing"] | false;
-    playerState.volume = doc["volume"] | 8;
-    playerState.bass = doc["bass"] | 0;
-    playerState.mid = doc["mid"] | 0;
-    playerState.treble = doc["treble"] | 0;
-    playerState.playlistIndex = doc["playlistIndex"] | 0;
+    // Constrain like the setters do — a corrupted or hand-edited file must
+    // not put the state outside the ranges the MPD/web volume math assumes
+    playerState.volume = constrain(doc["volume"] | 8, 0, 22);
+    playerState.bass = constrain(doc["bass"] | 0, -6, 6);
+    playerState.mid = constrain(doc["mid"] | 0, -6, 6);
+    playerState.treble = constrain(doc["treble"] | 0, -6, 6);
+    setPlaylistIndex(doc["playlistIndex"] | -1);
+    playerState.totalPlayTime = doc["totalPlayTime"] | 0UL;
     Serial.println("Loaded player state from SPIFFS");
   } else {
     Serial.println("No player state file found, using defaults");
@@ -212,10 +214,17 @@ void Player::loadPlayerState() {
     audio->setVolume(playerState.volume);
     audio->setTone(playerState.bass, playerState.mid, playerState.treble);
   }
-  // If it was playing, resume playback
+  // If it was playing, resume playback — but only if WiFi is already connected.
+  // Attempting to stream without a network silently fails and leaves playing=true
+  // with no audio, confusing the watchdog restart logic.
   if (playerState.playing && isPlaylistIndexValid()) {
-    Serial.println("Resuming playback from saved state");
-    startStream(getCurrentPlaylistItemURL(), getCurrentPlaylistItemName());
+    if (WiFi.status() == WL_CONNECTED) {
+      Serial.println("Resuming playback from saved state");
+      startStream(getCurrentPlaylistItemURL(), getCurrentPlaylistItemName());
+    } else {
+      Serial.println("WiFi not connected, deferring playback resume");
+      playerState.playing = false;
+    }
   }
 }
 
@@ -223,13 +232,14 @@ void Player::loadPlayerState() {
  * @brief Save player state to SPIFFS
  */
 void Player::savePlayerState() {
-  DynamicJsonDocument doc(PLAYER_STATE_BUFFER_SIZE);  // Use predefined buffer size
+  JsonDocument doc;
   doc["playing"] = playerState.playing;
   doc["volume"] = playerState.volume;
   doc["bass"] = playerState.bass;
   doc["mid"] = playerState.mid;
   doc["treble"] = playerState.treble;
   doc["playlistIndex"] = playerState.playlistIndex;
+  doc["totalPlayTime"] = playerState.totalPlayTime;
   if (writeJsonFile("/player.json", doc)) {
     Serial.println("Saved player state to SPIFFS");
     // Use critical section to protect against concurrent access to dirty flag
@@ -244,53 +254,50 @@ void Player::savePlayerState() {
  * Delegates to the playlist object's load method
  */
 void Player::loadPlaylist() {
-  playlist->load();  // Load using predefined buffer size PLAYLIST_BUFFER_SIZE
+  playlist->load();
+  playlistVersion++;
 }
 
 /**
- * @brief Save playlist to SPIFFS storage
- * Delegates to the playlist object's save method
+ * @brief Start replacing the playlist with an uploaded JSONL body
  */
-void Player::savePlaylist() {
-  playlist->save();  // Save using predefined buffer size PLAYLIST_BUFFER_SIZE
+bool Player::beginPlaylistUpload() {
+  return playlist->beginUpload();
 }
 
 /**
- * @brief Set playlist item at specific index
- * @param index Playlist index
- * @param name Stream name
- * @param url Stream URL
- * Delegates to the playlist object's setItem method
+ * @brief Feed a chunk of the uploaded JSONL body
  */
-void Player::setPlaylistItem(int index, const char* name, const char* url) {
-  playlist->setItem(index, name, url);
+void Player::writePlaylistUpload(const uint8_t* data, size_t len) {
+  playlist->writeUpload(data, len);
 }
 
 /**
- * @brief Add playlist item
- * @param name Stream name
- * @param url Stream URL
- * Delegates to the playlist object's addItem method
+ * @brief Abort a playlist upload, keeping the current playlist
  */
-void Player::addPlaylistItem(const char* name, const char* url) {
-  playlist->addItem(name, url);
+void Player::abortPlaylistUpload() {
+  playlist->abortUpload();
 }
 
 /**
- * @brief Remove playlist item at specific index
- * @param index Playlist index to remove
- * Delegates to the playlist object's removeItem method
+ * @brief Get the reason of the last failed playlist upload
  */
-void Player::removePlaylistItem(int index) {
-  playlist->removeItem(index);
+const char* Player::getPlaylistUploadError() const {
+  return playlist->getUploadError();
 }
 
 /**
- * @brief Clear all playlist items
- * Delegates to the playlist object's clear method
+ * @brief Finish a playlist upload and swap the new playlist in
+ * @details The selection is re-resolved by matching the current stream URL
+ * against the new list (stays -1 if not found), so a stale index is never
+ * persisted and resumed as the wrong station after a reboot.
+ * @return true if the playlist was replaced
  */
-void Player::clearPlaylist() {
-  playlist->clear();
+bool Player::endPlaylistUpload() {
+  if (!playlist->endUpload()) return false;
+  playlistVersion++;
+  playerState.playlistIndex = playlist->findByUrl(streamInfo.url);
+  return true;
 }
 
 /**
@@ -325,14 +332,9 @@ int Player::getNextPlaylistItem() const {
  * @return Previous playlist item index
  */
 int Player::getPrevPlaylistItem() const {
-  if (playlist->getCount() <= 0) {
-    // No items
-    return -1;
-  }
-  // Do not wrap over
-  if (playerState.playlistIndex <= 0) {
-    return 0;
-  }
+  int n = playlist->getCount();
+  if (n <= 0) return -1;
+  if (playerState.playlistIndex <= 0) return n - 1;  // wrap to last
   return playerState.playlistIndex - 1;
 }
 
@@ -343,7 +345,9 @@ int Player::getPrevPlaylistItem() const {
  * @return true if playlist index is valid, false otherwise
  */
 bool Player::isPlaylistIndexValid() const {
-  return (playlist->getCount() > 0 && playerState.playlistIndex < playlist->getCount());
+  return (playlist->getCount() > 0 &&
+          playerState.playlistIndex >= 0 &&
+          playerState.playlistIndex < playlist->getCount());
 }
 
 /**
@@ -379,6 +383,22 @@ const StreamInfo& Player::getPlaylistItem(int index) const {
 }
 
 /**
+ * @brief Find the playlist index of a stream URL
+ * @return Index of the first matching entry, or -1
+ */
+int Player::findPlaylistUrl(const char* url) const {
+  return playlist->findByUrl(url);
+}
+
+/**
+ * @brief Visit playlist entries in order (single file pass)
+ * @param fn Called with (index, entry); return false to stop early
+ */
+void Player::forEachPlaylistItem(const std::function<bool(int, const StreamInfo&)>& fn) const {
+  playlist->forEach(fn);
+}
+
+/**
  * @brief Start streaming an audio stream
  * Stops any currently playing stream and begins playing a new one
  * If called without parameters, resumes playback of streamURL if available
@@ -387,10 +407,10 @@ const StreamInfo& Player::getPlaylistItem(int index) const {
  */
 void Player::startStream(const char* url, const char* name) {
   bool resume = false;
-  // Stop the currently playing stream if the stream changes
+  // Stop the currently playing stream if the stream changes; defer the
+  // display/client notification to the start of the new stream below
   if (audio && url && strlen(url) > 0) {
-    // Stop first
-    stopStream();
+    stopStream(false);
   }
   // If no URL provided, check if we have a current stream to resume
   if (!url || strlen(url) == 0) {
@@ -408,47 +428,66 @@ void Player::startStream(const char* url, const char* name) {
       return;
     }
   }
-  // Validate inputs
-  if (!url || !name) {
-    Serial.println("Error: NULL stream URL or name pointer passed to startStream");
+  // Validate URL pointer (name was already defaulted above if needed)
+  if (!url) {
+    Serial.println("Error: NULL stream URL pointer passed to startStream");
     return;
   }
-  // Check for empty strings
-  if (strlen(url) == 0 || strlen(name) == 0) {
-    Serial.println("Error: Empty stream URL or name passed to startStream");
-    return;
+  // Allow empty name — use fallback
+  if (!name || strlen(name) == 0) {
+    name = "Unknown Station";
   }
   // Validate URL format
   if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) {
     Serial.println("Error: Invalid URL format");
     return;
   }
-  // Keep the stream url and name if they are new
+  // Keep the stream url and name if they are new (locked setters: core 0
+  // callbacks and snapshot readers touch the same struct)
   if (!resume) {
-    strncpy(streamInfo.url, url, sizeof(streamInfo.url) - 1);
-    streamInfo.url[sizeof(streamInfo.url) - 1] = '\0';
-    strncpy(streamInfo.name, name, sizeof(streamInfo.name) - 1);
-    streamInfo.name[sizeof(streamInfo.name) - 1] = '\0';
+    setStreamUrl(url);
+    setStreamName(name);
   }
-  // Set playback status to playing
-  playerState.playing = true;
-  // Track play time
-  playerState.playStartTime = millis() / 1000;  // Store in seconds
   // Turn on LED when playing (if LED pin is configured)
   if (config.led_pin >= 0) {
     digitalWrite(config.led_pin, HIGH);
   }
-  // Use ESP32-audioI2S to play the stream
+  // Use ESP32-audioI2S to play the stream; only set playing on confirmed connect
   if (audio) {
+    // Audio is not thread-safe: park the core 0 task while rebuilding the stream
+    pauseAudioTask();
     bool audioConnected = audio->connecttohost(url);
+    resumeAudioTask();
     if (!audioConnected) {
       Serial.println("Error: Failed to connect to audio stream");
-      playerState.playing = false;
-      clearStreamInfo();
+      if (resume) {
+        // Watchdog/resume reconnect failed (e.g. momentary network blip):
+        // keep streamInfo and playing=true so the main-loop watchdog keeps
+        // retrying instead of permanently dropping the station. Set playing
+        // explicitly — audio_error_on_connect already cleared it.
+        playerState.playing = true;
+        Serial.println("Keeping stream state for retry");
+      } else {
+        playerState.playing = false;
+        clearStreamInfo();
+        if (config.led_pin >= 0) digitalWrite(config.led_pin, LOW);
+      }
     } else {
       playerState.playing = true;
+      // A resume skips stopStream(): bank the elapsed segment before
+      // resetting the start time, or it would be lost from totalPlayTime
+      if (playerState.playStartTime > 0) {
+        playerState.totalPlayTime += (millis() - playerState.playStartTime) / 1000;
+        setDirty();
+      }
+      // Track play time (store raw millis so subtraction wraps safely)
+      playerState.playStartTime = millis();
       Serial.println("Successfully connected to audio stream");
     }
+  } else {
+    Serial.println("Error: Audio not initialised, cannot start stream");
+    playerState.playing = false;
+    if (config.led_pin >= 0) digitalWrite(config.led_pin, LOW);
   }
   updateDisplay();        // Refresh the display with new playback info
   sendStatusToClients();  // Notify clients of status change
@@ -460,25 +499,33 @@ void Player::startStream(const char* url, const char* name) {
  * This function stops audio playback, clears stream information, and resets
  * the playback state to stopped.
  */
-void Player::stopStream() {
+void Player::stopStream(bool notify) {
   // Stop the audio playback
   if (audio) {
+    // Audio is not thread-safe: park the core 0 task while tearing down
+    pauseAudioTask();
     audio->stopSong();
+    resumeAudioTask();
   }
   // Set playback status to stopped
   playerState.playing = false;
   clearStreamInfo();
   // Update total play time when stopping
   if (playerState.playStartTime > 0) {
-    playerState.totalPlayTime += (millis() / 1000) - playerState.playStartTime;
+    playerState.totalPlayTime += (millis() - playerState.playStartTime) / 1000;
     playerState.playStartTime = 0;
+    setDirty();
   }
   // Turn off LED when stopped (if LED pin is configured)
   if (config.led_pin >= 0) {
     digitalWrite(config.led_pin, LOW);
   }
-  updateDisplay();  // Refresh the display
-  sendStatusToClients();  // Notify clients of status change
+  // Skip the intermediate refresh when stopping as part of a station change;
+  // startStream() notifies once the new stream is up
+  if (notify) {
+    updateDisplay();  // Refresh the display
+    sendStatusToClients();  // Notify clients of status change
+  }
 }
 
 /**
@@ -509,7 +556,7 @@ Audio* Player::setupAudioOutput() {
   audio->setBufsize(4096, 1048576); // 4KB in RAM, 1MB in PSRAM
   #else
   Serial.println("PSRAM not supported on this board, using smaller audio buffer");
-  audio->setBufsize(8192, 0); // 32KB in RAM only
+  audio->setBufsize(8192, 0); // 8KB in RAM only
   #endif
   return audio;
 }
@@ -532,8 +579,6 @@ void Player::handleAudio() {
   if (audio) {
     audio->loop();
   }
-  // Add yield to prevent blocking
-  yield();
 }
 
 /**

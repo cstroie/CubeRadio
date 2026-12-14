@@ -33,6 +33,20 @@
  * - Quote removal for both single and double quotes
  * - Safe integer conversion with fallback to 0 for invalid values
  * 
+ * @brief Volume scale conversions between hardware (0-22) and MPD (0-100)
+ * @details Both directions round to nearest. With truncating map() the
+ * roundtrip lost a step: getvol on hardware 4 returned 18, and setvol 18
+ * truncated back to 3 — so clients echoing the volume drifted it downward.
+ * Rounded conversions are roundtrip-stable for every hardware step.
+ */
+static int volToPercent(int vol) {
+  return (vol * 100 + 11) / 22;
+}
+static int percentToVol(int percent) {
+  return (percent * 22 + 50) / 100;
+}
+
+/**
  * @param valueStr The value string to parse
  * @return The parsed value as integer, or 0 if parsing fails
  */
@@ -288,9 +302,10 @@ void MPDInterface::handleListCommand(const String& args) {
       mpdClient.print("Album: WebRadio\n");
     } else if (tagType.startsWith("title")) {
       // Return the playlist
-      for (int i = 0; i < this->player.getPlaylistCount(); i++) {
-        mpdClient.print("Title: " + String(this->player.getPlaylistItem(i).name) + "\n");
-      }
+      this->player.forEachPlaylistItem([&](int, const StreamInfo& item) {
+        mpdClient.print("Title: " + String(item.name) + "\n");
+        return true;
+      });
     }
   } else {
     mpdClient.print(mpdResponseError("list", "Missing tag type"));
@@ -475,7 +490,8 @@ void MPDInterface::handleStatsCommand(const String& args) {
   unsigned long uptime = (millis() / 1000);
   unsigned long playtime = this->player.getTotalPlayTime();
   if (this->player.isPlaying() && this->player.getPlayStartTime() > 0) {
-    playtime += (millis() / 1000) - this->player.getPlayStartTime();
+    // playStartTime is in milliseconds; unsigned subtraction handles rollover
+    playtime += (millis() - this->player.getPlayStartTime()) / 1000;
   }
   // Send stats information
   mpdClient.print("artists: 1\n");
@@ -697,7 +713,7 @@ void MPDInterface::handleClearCommand(const String& args) {
  * @param args Command arguments (not used for getvol command)
  */
 void MPDInterface::handleGetVolCommand(const String& args) {
-  int volPercent = map(this->player.getVolume(), 0, 22, 0, 100);
+  int volPercent = volToPercent(this->player.getVolume());
   mpdClient.print("volume: " + String(volPercent) + "\n");
   mpdClient.print(mpdResponseOK());
 }
@@ -837,10 +853,14 @@ void MPDInterface::handlePlaylistInfoCommand(const String& args) {
  * @param args Command arguments (not used for currentsong command)
  */
 void MPDInterface::handleCurrentSongCommand(const String& args) {
-  if (this->player.isPlaying() && strlen(this->player.getStreamName()) > 0) {
-    mpdClient.print("file: " + String(this->player.getStreamUrl()) + "\n");
-    if (strlen(this->player.getStreamTitle()) > 0) {
-      String streamTitleStr = String(this->player.getStreamTitle());
+  // Snapshot under the spinlock: core 0 callbacks may be rewriting the
+  // strings while this response is assembled
+  StreamInfoData info;
+  this->player.getStreamInfoSnapshot(info);
+  if (this->player.isPlaying() && strlen(info.name) > 0) {
+    mpdClient.print("file: " + String(info.url) + "\n");
+    if (strlen(info.title) > 0) {
+      String streamTitleStr = String(info.title);
       // Check if stream title contains " - " separator for artist/track parsing
       int separatorPos = streamTitleStr.indexOf(" - ");
       if (separatorPos != -1) {
@@ -855,7 +875,7 @@ void MPDInterface::handleCurrentSongCommand(const String& args) {
       }
     } else {
       // No stream title, use stream name as fallback
-      mpdClient.print("Title: " + String(this->player.getStreamName()) + "\n");
+      mpdClient.print("Title: " + String(info.name) + "\n");
     }
     mpdClient.print("Album: WebRadio\n");
     mpdClient.print("Id: " + String(this->player.getPlaylistIndex()) + "\n");
@@ -893,13 +913,13 @@ void MPDInterface::handleCurrentSongCommand(const String& args) {
  */
 void MPDInterface::handleStatusCommand(const String& args) {
   int index = this->player.getPlaylistIndex();
-  int volPercent = map(this->player.getVolume(), 0, 22, 0, 100);
+  int volPercent = volToPercent(this->player.getVolume());
   mpdClient.print("volume: " + String(volPercent) + "\n");
   mpdClient.print("repeat: 0\n");
   mpdClient.print("random: 0\n");
   mpdClient.print("single: 0\n");
   mpdClient.print("consume: 0\n");
-  mpdClient.print("playlist: 1\n");
+  mpdClient.print("playlist: " + String(this->player.getPlaylistVersion()) + "\n");
   mpdClient.print("playlistlength: " + String(this->player.getPlaylistCount()) + "\n");
   mpdClient.print("mixrampdb: 0.000000\n");
   mpdClient.print("state: " + String(this->player.isPlaying() ? "play" : "stop") + "\n");
@@ -909,7 +929,8 @@ void MPDInterface::handleStatusCommand(const String& args) {
     // Calculate elapsed time since playback started
     unsigned long elapsed = 0;
     if (this->player.getPlayStartTime() > 0) {
-      elapsed = (millis() / 1000) - this->player.getPlayStartTime();
+      // playStartTime is in milliseconds; unsigned subtraction handles rollover
+      elapsed = (millis() - this->player.getPlayStartTime()) / 1000;
     }
     mpdClient.print("elapsed: " + String(elapsed) + ".000\n");
     mpdClient.print("bitrate: " + String(this->player.getBitrate()) + "\n");
@@ -1160,14 +1181,19 @@ void MPDInterface::handleVolumeCommand(const String& args) {
       mpdClient.print(mpdResponseError("volume", "Volume change out of range"));
       return;
     }
+    // A relative change of 0 is a no-op, not a +1 bump
+    if (volumeChange == 0) {
+      mpdClient.print(mpdResponseOK());
+      return;
+    }
     // Get volume change as value for MPD compatibility
     int volumeChangeMPD = map(abs(volumeChange), 0, 100, 0, 22);
-    // If the volume change is less than 1 after mapping, use 1 to ensure a change
+    // A nonzero requested change must still move the volume by at least 1
     if (volumeChangeMPD < 1)
       volumeChangeMPD = 1;
     // Apply the original sign to the mapped value
-      if (volumeChange < 0)
-        volumeChangeMPD = -volumeChangeMPD;
+    if (volumeChange < 0)
+      volumeChangeMPD = -volumeChangeMPD;
     // Apply the volume change
     this->player.setVolume(this->player.getVolume() + volumeChangeMPD);
     updateDisplay();
@@ -1217,9 +1243,9 @@ void MPDInterface::handleSetVolCommand(const String& args) {
     int newVolume = parseValue(args);
     // Validate volume range (0-100 for MPD compatibility)
     if (newVolume >= 0 && newVolume <= 100) {
-      int mpdVol = map(this->player.getVolume(), 0, 22, 0, 100);
+      int mpdVol = volToPercent(this->player.getVolume());
       // Convert from MPD's 0-100 scale to ESP32-audioI2S 0-22 scale
-      int volume = map(newVolume, 0, 100, 0, 22);
+      int volume = percentToVol(newVolume);
       // If the volume stays the same after mapping, ensure a change
       if (volume == this->player.getVolume()) {
         if (newVolume < mpdVol)
@@ -1299,31 +1325,17 @@ void MPDInterface::handlePlayCommand(const String& args) {
 
 /**
  * @brief Handle the MPD kill command
- * @details This function processes the MPD "kill" command by restarting the
- * ESP32 device. This provides a way for MPD clients to trigger a system
- * restart through the standard MPD protocol.
- * 
- * The function implements MPD protocol compatibility by:
- * - Accepting the command without error
- * - Returning standard OK response before restart
- * - Flushing the client connection before restart
- * - Using ESP.restart() to perform system restart
- * 
- * Restart behavior:
- * - Sends OK response to acknowledge command
- * - Flushes client connection to ensure delivery
- * - Calls ESP.restart() to reboot the device
- * 
- * This command provides MPD clients with a standard way to restart the
- * CubeRadio device without requiring direct access to the web interface.
- * 
+ * @details Standard MPD "kill" reboots the server. Here it would let any
+ * unauthenticated client on the LAN/AP reboot the device at will (trivial
+ * DoS), and a networked radio appliance has no legitimate need for it. The
+ * command is accepted and ACKed for protocol compatibility but no longer
+ * reboots; reset is available physically.
+ *
  * @param args Command arguments (not used for kill command)
  */
 void MPDInterface::handleKillCommand(const String& args) {
+  // Intentionally does not reboot — see above
   mpdClient.print(mpdResponseOK());
-  mpdClient.flush();
-  // Use ESP32 restart function
-  ESP.restart();
 }
 
 /**
@@ -1353,10 +1365,13 @@ void MPDInterface::handleKillCommand(const String& args) {
  */
 void MPDInterface::handleIdleCommand(const String& args) {
   inIdleMode = true;
-  // Initialize hashes for tracking changes
+  // Initialize hashes for tracking changes; hash a snapshot so a core 0
+  // callback rewriting the title mid-loop can't produce a phantom change
+  StreamInfoData info;
+  this->player.getStreamInfoSnapshot(info);
   lastTitleHash = 0;
-  for (int i = 0; this->player.getStreamTitle()[i]; i++) {
-    lastTitleHash = lastTitleHash * 31 + this->player.getStreamTitle()[i];
+  for (int i = 0; info.title[i]; i++) {
+    lastTitleHash = lastTitleHash * 31 + info.title[i];
   }
   lastStatusHash = this->player.isPlaying() ? 1 : 0;
   lastStatusHash = lastStatusHash * 31 + this->player.getVolume();
@@ -1463,17 +1478,26 @@ void MPDInterface::handleCommandListOkBeginCommand(const String& args) {
  */
 void MPDInterface::handleCommandListEndCommand(const String& args) {
   if (inCommandList) {
-    // Execute all buffered commands
+    // Execute all buffered commands, stopping at the first failure as the
+    // MPD spec requires; the failing command has already sent its ACK
+    commandFailed = false;
+    bool listFailed = false;
     for (int i = 0; i < commandListCount; i++) {
       // Yield to allow other tasks to run
       yield();
       handleMPDCommand(commandList[i]);
+      if (commandFailed) {
+        listFailed = true;
+        break;
+      }
     }
     // Reset command list state
     inCommandList = false;
     commandListOK = false;
     commandListCount = 0;
-    mpdClient.print(mpdResponseOK());
+    if (!listFailed) {
+      mpdClient.print(mpdResponseOK());
+    }
   } else {
     mpdClient.print(mpdResponseError("command_list", "Not in command list mode"));
   }
@@ -1597,8 +1621,8 @@ const MPDInterface::MPDCommand MPDInterface::commandRegistry[] = {
   {"list", &MPDInterface::handleListCommand, false},
   {"search", &MPDInterface::handleSearchCommand, false},
   {"find", &MPDInterface::handleFindCommand, false},
-  {"seek", &MPDInterface::handleSeekCommand, false},
   {"seekid", &MPDInterface::handleSeekIdCommand, false},
+  {"seek", &MPDInterface::handleSeekCommand, false},
   {"tagtypes", &MPDInterface::handleTagTypesCommand, false},
   {"plchanges", &MPDInterface::handlePlChangesCommand, false},
   {"idle", &MPDInterface::handleIdleCommand, true},
@@ -1645,6 +1669,7 @@ void MPDInterface::handleClient() {
         commandListCount = 0;
         inIdleMode = false;
         commandBuffer = "";
+        discardingCommand = false;
         return;
     }
     // Handle new client connections
@@ -1661,12 +1686,6 @@ void MPDInterface::handleClient() {
             }
             return;
         }
-        // Properly close existing client first
-        if (mpdClient && mpdClient.connected()) {
-            mpdClient.flush();
-            delay(1);
-            mpdClient.stop();
-        }
         // Accept the new client connection
         mpdClient = mpdServer.available();
         // Send MPD welcome message with error checking
@@ -1679,6 +1698,7 @@ void MPDInterface::handleClient() {
         commandListCount = 0;
         inIdleMode = false;
         commandBuffer = "";
+        discardingCommand = false;
     }
     // Process client if connected
     if (mpdClient && mpdClient.connected()) {
@@ -1718,32 +1738,38 @@ void MPDInterface::handleClient() {
 void MPDInterface::handleIdleMode() {
   // Check for title changes using hash computation
   // Uses polynomial rolling hash with base 31 for good distribution
+  // Hash a snapshot so a core 0 callback rewriting the title mid-loop can't
+  // produce a torn hash and a spurious (or missed) idle notification
+  StreamInfoData info;
+  this->player.getStreamInfoSnapshot(info);
   unsigned long currentTitleHash = 0;
-  for (int i = 0; this->player.getStreamTitle()[i]; i++) {
-    currentTitleHash = currentTitleHash * 31 + this->player.getStreamTitle()[i];
+  for (int i = 0; info.title[i]; i++) {
+    currentTitleHash = currentTitleHash * 31 + info.title[i];
   }
   // Check for status changes using hash computation
   // Combines playing status (boolean) and volume (0-22) into a single hash
   unsigned long currentStatusHash = this->player.isPlaying() ? 1 : 0;
   currentStatusHash = currentStatusHash * 31 + this->player.getVolume();
   // Prepare to send idle response if changes detected
-  bool sendIdleResponse = false;
-  String idleChanges = "";
-  // Check for title change - indicates playlist content change
+  bool playerChanged = false;
+  bool mixerChanged = false;
+  // Check for title change - the current song's metadata changed, which is
+  // a "player" subsystem change in MPD terms (clients refetch currentsong)
   if (currentTitleHash != lastTitleHash) {
-    idleChanges += "changed: playlist\n";
     lastTitleHash = currentTitleHash;
-    sendIdleResponse = true;
+    playerChanged = true;
   }
   // Check for status change - indicates player or mixer state change
   if (currentStatusHash != lastStatusHash) {
-    idleChanges += "changed: player\n";
-    idleChanges += "changed: mixer\n";
     lastStatusHash = currentStatusHash;
-    sendIdleResponse = true;
+    playerChanged = true;
+    mixerChanged = true;
   }
   // Send idle response if there are changes
-  if (sendIdleResponse) {
+  if (playerChanged || mixerChanged) {
+    String idleChanges = "";
+    if (playerChanged) idleChanges += "changed: player\n";
+    if (mixerChanged) idleChanges += "changed: mixer\n";
     if (mpdClient && mpdClient.connected()) {
         mpdClient.print(idleChanges);
         mpdClient.print(mpdResponseOK());
@@ -1751,18 +1777,28 @@ void MPDInterface::handleIdleMode() {
     inIdleMode = false;
     return;
   }
-  // Check if there's data available (for noidle command)
-  if (mpdClient && mpdClient.connected() && mpdClient.available()) {
-    String command = mpdClient.readStringUntil('\n');
+  // Check if there's data available (for noidle command). Accumulate
+  // characters non-blockingly: readStringUntil() would stall the main loop
+  // for up to the 1 s stream timeout on a partial line.
+  while (mpdClient && mpdClient.connected() && mpdClient.available()) {
+    char c = mpdClient.read();
+    if (c != '\n') {
+      // Reuse the async command buffer; same overflow cap as normal mode
+      if (commandBuffer.length() < 512) {
+        commandBuffer += c;
+      }
+      continue;
+    }
+    String command = commandBuffer;
+    commandBuffer = "";
     command.trim();
     Serial.println("MPD Command: " + command);
     // Handle noidle command to exit idle mode
     if (command == "noidle") {
       inIdleMode = false;
-      if (mpdClient && mpdClient.connected()) {
-          mpdClient.print(mpdResponseOK());
-      }
+      mpdClient.print(mpdResponseOK());
     }
+    break; // Process one command at a time
   }
 }
 /**
@@ -1839,6 +1875,12 @@ void MPDInterface::handleAsyncCommands() {
     while (mpdClient.available()) {
         char c = mpdClient.read();
         if (c == '\n') {
+            // An oversized command was being discarded; resume normally
+            if (discardingCommand) {
+                discardingCommand = false;
+                commandBuffer = "";
+                continue;
+            }
             // Process complete command
             String command = commandBuffer;
             command.trim();
@@ -1855,8 +1897,16 @@ void MPDInterface::handleAsyncCommands() {
                 }
             }
             break; // Process one command at a time to avoid blocking
-        } else {
-            commandBuffer += c;
+        } else if (!discardingCommand) {
+            // Cap the buffer so a client sending data without newlines
+            // cannot exhaust the heap; discard the rest of the line
+            if (commandBuffer.length() >= 512) {
+                commandBuffer = "";
+                discardingCommand = true;
+                mpdClient.print(mpdResponseError("", "Command too long"));
+            } else {
+                commandBuffer += c;
+            }
         }
     }
 }
@@ -1891,17 +1941,26 @@ void MPDInterface::handleAsyncCommands() {
  */
 void MPDInterface::handleCommandList(const String& command) {
   if (command == "command_list_end") {
-    // Execute all buffered commands
+    // Execute all buffered commands, stopping at the first failure as the
+    // MPD spec requires; the failing command has already sent its ACK
+    commandFailed = false;
+    bool listFailed = false;
     for (int i = 0; i < commandListCount; i++) {
       // Yield to allow other tasks to run
       yield();
       handleMPDCommand(commandList[i]);
+      if (commandFailed) {
+        listFailed = true;
+        break;
+      }
     }
     // Reset command list state
     inCommandList = false;
     commandListOK = false;
     commandListCount = 0;
-    mpdClient.print(mpdResponseOK());
+    if (!listFailed) {
+      mpdClient.print(mpdResponseOK());
+    }
   } else {
     // Buffer the command
     if (commandListCount < MAX_COMMAND_LIST_SIZE) {
@@ -1969,6 +2028,8 @@ String MPDInterface::mpdResponseOK() {
  * @return Error response string in MPD format
  */
 String MPDInterface::mpdResponseError(const String& command, const String& message) {
+  // Record the failure so command list execution can abort per the MPD spec
+  commandFailed = true;
   // Determine appropriate error code based on message content
   int errorCode = 5; // Default to ACK_ERROR_NO_EXIST
   // Map common error conditions to appropriate MPD error codes
@@ -2010,8 +2071,7 @@ String MPDInterface::mpdResponseError(const String& command, const String& messa
  * 3=artist/album (file+title+artist+album+id+pos+lastmod)
  */
 void MPDInterface::sendPlaylistInfo(int detailLevel) {
-  for (int i = 0; i < min(this->player.getPlaylistCount(), MAX_PLAYLIST_SIZE); i++) {
-    const StreamInfo& item = this->player.getPlaylistItem(i);
+  this->player.forEachPlaylistItem([&](int i, const StreamInfo& item) {
     mpdClient.print("file: " + String(item.url) + "\n");
     mpdClient.print("Title: " + String(item.name) + "\n");
     if (detailLevel >= 3) {
@@ -2029,7 +2089,8 @@ void MPDInterface::sendPlaylistInfo(int detailLevel) {
       mpdClient.print("Track: " + String(i + 1) + "\n");
       mpdClient.print("Last-Modified: " + String(BUILD_TIME) + "\n");
     }
-  }
+    return true;
+  });
 }
 
 /**
@@ -2123,18 +2184,17 @@ void MPDInterface::handleMPDSearchCommand(const String& args, bool exactMatch) {
     return;
   }
   // Search in playlist names
-  for (int i = 0; i < this->player.getPlaylistCount(); i++) {
-    const StreamInfo& item = this->player.getPlaylistItem(i);
+  String lowerSearch = searchTerm;
+  lowerSearch.toLowerCase();
+  this->player.forEachPlaylistItem([&](int i, const StreamInfo& item) {
     String playlistName = String(item.name);
     // Validate playlist name
     if (playlistName.length() == 0) {
-      continue;
+      return true;
     }
-    // Convert both to lowercase for case-insensitive comparison
+    // Convert to lowercase for case-insensitive comparison
     String lowerName = playlistName;
     lowerName.toLowerCase();
-    String lowerSearch = searchTerm;
-    lowerSearch.toLowerCase();
     // Determine if there's a match based on mode
     bool match = false;
     if (exactMatch) {
@@ -2152,7 +2212,8 @@ void MPDInterface::handleMPDSearchCommand(const String& args, bool exactMatch) {
       mpdClient.print("Last-Modified: " + String(BUILD_TIME) + "\n");
     }
     yield(); // Allow other tasks to run
-  }
+    return true;
+  });
 }
 
 /**
@@ -2218,12 +2279,16 @@ bool MPDInterface::executeCommand(const String& command) {
         return true;
       }
     } else {
-      if (command.startsWith(cmd.name)) {
-        // Extract arguments (everything after the command name)
+      // Prefix match must end at a word boundary: the command is either
+      // exactly the name or followed by a space. Without this, e.g.
+      // "playlist" would match "play" with args "ist" and start playback.
+      size_t nameLen = strlen(cmd.name);
+      if (command.startsWith(cmd.name) &&
+          (command.length() == nameLen || command.charAt(nameLen) == ' ')) {
+        // Extract arguments (everything after the command name and space)
         String args = "";
-        if (command.length() > strlen(cmd.name)) {
-          // +1 for space
-          args = command.substring(strlen(cmd.name) + 1);
+        if (command.length() > nameLen) {
+          args = command.substring(nameLen + 1);
         }
         (this->*cmd.handler)(args);
         return true;

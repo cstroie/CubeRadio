@@ -74,7 +74,7 @@ function renderPlaylist() {
  *
  * This function updates either the name or URL field of a stream at the specified index.
  * It performs appropriate validation based on the field being updated:
- * - For URLs: Validates format, structure, and length (max 128 chars)
+ * - For URLs: Validates format, structure, and length (max 255 chars)
  * - For names: Validates non-empty and length (max 96 chars)
  *
  * @param {number} index - The index of the stream to update
@@ -207,10 +207,10 @@ async function savePlaylistInternal() {
     saveButton.textContent = "Saving playlist...";
     saveButton.disabled = true;
   }
-  // Convert streams to JSON
+  // Convert streams to JSON Lines
   let jsonData;
   try {
-    jsonData = JSON.stringify(streams);
+    jsonData = toJSONL(streams);
   } catch (error) {
     console.error("Error serializing playlist:", error);
     showModal("Error serializing playlist", error);
@@ -227,7 +227,7 @@ async function savePlaylistInternal() {
     const response = await fetch("/api/streams", {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
+        "Content-Type": "application/x-ndjson",
         "X-Requested-With": "XMLHttpRequest",
       },
       body: jsonData,
@@ -350,7 +350,7 @@ function handleDragEnd(e) {
  * This function handles the addition of a new stream to the playlist. It performs
  * comprehensive validation on both the stream name and URL including:
  * - Non-empty validation
- * - Length limits (96 chars for name, 128 chars for URL)
+ * - Length limits (96 chars for name, 255 chars for URL)
  * - URL format validation (must start with http:// or https://)
  * - Proper URL structure validation
  *
@@ -367,8 +367,8 @@ function addStation() {
   name.removeAttribute("aria-invalid");
   url.removeAttribute("aria-invalid");
   // Check if playlist is already at maximum capacity
-  if (streams.length >= 20) {
-    showModal("Error", "Playlist is full. Maximum 20 streams allowed.");
+  if (streams.length >= MAX_PLAYLIST_SIZE) {
+    showModal("Error", `Playlist is full. Maximum ${MAX_PLAYLIST_SIZE} streams allowed.`);
     return;
   }
   // Debug log
@@ -727,6 +727,8 @@ async function uploadPlaylist() {
   let fileType;
   if (fileName.endsWith(".json")) {
     fileType = "json";
+  } else if (fileName.endsWith(".jsonl") || fileName.endsWith(".ndjson")) {
+    fileType = "jsonl";
   } else if (fileName.endsWith(".m3u") || fileName.endsWith(".m3u8")) {
     fileType = "m3u";
   } else if (fileName.endsWith(".pls")) {
@@ -755,9 +757,10 @@ async function uploadPlaylist() {
       let playlistData;
 
       // Process based on file type
-      if (fileType === "json") {
-        // Parse JSON content
-        const jsonData = JSON.parse(fileContent);
+      if (fileType === "json" || fileType === "jsonl") {
+        // Parse JSON array or JSON Lines content
+        const jsonData =
+          fileType === "jsonl" ? parseJSONL(fileContent) : JSON.parse(fileContent);
 
         // Validate the JSON structure
         if (!Array.isArray(jsonData)) {
@@ -860,30 +863,18 @@ async function downloadJSON() {
   }
 
   try {
-    const response = await fetch("/api/streams", {
-      headers: {
-        Accept: "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-      },
-    });
-    console.log("Download JSON response status:", response.status);
-
-    if (response.ok) {
-      const jsonContent = await response.text();
-      const blob = new Blob([jsonContent], { type: "application/json" });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download =
-        "CubeRadio-" + new Date().toISOString().split("T")[0] + ".json";
-      document.body.appendChild(a);
-      a.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-    } else {
-      const error = await response.text();
-      console.error("Error downloading JSON:", error);
-    }
+    const jsonData = await fetchStreams();
+    const jsonContent = JSON.stringify(jsonData, null, 2);
+    const blob = new Blob([jsonContent], { type: "application/json" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download =
+      "CubeRadio-" + new Date().toISOString().split("T")[0] + ".json";
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
   } catch (error) {
     console.error("Error downloading JSON:", error);
   } finally {
@@ -905,31 +896,18 @@ async function downloadM3U() {
   }
 
   try {
-    const response = await fetch("/api/streams", {
-      headers: {
-        Accept: "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-      },
-    });
-    console.log("Download JSON response status:", response.status);
-
-    if (response.ok) {
-      const jsonData = await response.json();
-      const m3uContent = convertJSONToM3U(jsonData);
-      const blob = new Blob([m3uContent], { type: "audio/x-mpegurl" });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download =
-        "CubeRadio-" + new Date().toISOString().split("T")[0] + ".m3u";
-      document.body.appendChild(a);
-      a.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-    } else {
-      const error = await response.text();
-      console.error("Error downloading JSON:", error);
-    }
+    const jsonData = await fetchStreams();
+    const m3uContent = convertJSONToM3U(jsonData);
+    const blob = new Blob([m3uContent], { type: "audio/x-mpegurl" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download =
+      "CubeRadio-" + new Date().toISOString().split("T")[0] + ".m3u";
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
   } catch (error) {
     console.error("Error downloading playlist:", error);
   } finally {
@@ -951,31 +929,18 @@ async function downloadPLS() {
   }
 
   try {
-    const response = await fetch("/api/streams", {
-      headers: {
-        Accept: "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-      },
-    });
-    console.log("Download JSON response status:", response.status);
-
-    if (response.ok) {
-      const jsonData = await response.json();
-      const plsContent = convertJSONToPLS(jsonData);
-      const blob = new Blob([plsContent], { type: "audio/x-scpls" });
-      const url = window.URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download =
-        "CubeRadio-" + new Date().toISOString().split("T")[0] + ".pls";
-      document.body.appendChild(a);
-      a.click();
-      window.URL.revokeObjectURL(url);
-      document.body.removeChild(a);
-    } else {
-      const error = await response.text();
-      console.error("Error downloading JSON:", error);
-    }
+    const jsonData = await fetchStreams();
+    const plsContent = convertJSONToPLS(jsonData);
+    const blob = new Blob([plsContent], { type: "audio/x-scpls" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download =
+      "CubeRadio-" + new Date().toISOString().split("T")[0] + ".pls";
+    document.body.appendChild(a);
+    a.click();
+    window.URL.revokeObjectURL(url);
+    document.body.removeChild(a);
   } catch (error) {
     console.error("Error downloading playlist:", error);
   } finally {

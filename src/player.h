@@ -20,10 +20,10 @@
 #define PLAYER_H
 
 #include <Arduino.h>
+#include <functional>
 
 // Buffer size constants
 #define PLAYER_STATE_BUFFER_SIZE 512   // JSON buffer for player state (512 bytes = 2^9)
-#define PLAYLIST_BUFFER_SIZE 4096      // JSON buffer for playlist data (4KB = 2^12)
 
 // Forward declarations
 class Audio;
@@ -37,7 +37,6 @@ struct StreamInfoData {
   char url[256];    ///< Stream URL
   char name[128];   ///< Stream name
   char title[128];  ///< Current track title
-  char icyUrl[256]; ///< ICY URL
   char iconUrl[256];///< Stream icon URL
   int bitrate;      ///< Stream bitrate
 };
@@ -66,6 +65,7 @@ private:
   StreamInfoData streamInfo;
   Playlist* playlist;
   Audio* audio;
+  unsigned long playlistVersion = 1; ///< Bumped on every playlist change (MPD status)
   portMUX_TYPE spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 public:
@@ -89,6 +89,7 @@ public:
   int getTreble() const { return playerState.treble; }
   int getPlaylistIndex() const { return playerState.playlistIndex; }
   int getPlaylistCount() const;
+  unsigned long getPlaylistVersion() const { return playlistVersion; }
   int getBitrate() const { return streamInfo.bitrate; }
 
   // Playlist navigation helper functions
@@ -123,35 +124,43 @@ public:
   void resetDirty();
 
   // Stream info getters
+  // Copy the whole stream info under the spinlock; use this when reading the
+  // strings on core 1 while audio callbacks on core 0 may be writing them
+  void getStreamInfoSnapshot(StreamInfoData& out) {
+    taskENTER_CRITICAL(&spinlock);
+    out = streamInfo;
+    taskEXIT_CRITICAL(&spinlock);
+  }
   const char* getStreamUrl() const { return streamInfo.url; }
   const char* getStreamName() const { return streamInfo.name; }
   const char* getStreamTitle() const { return streamInfo.title; }
-  const char* getStreamIcyUrl() const { return streamInfo.icyUrl; }
   const char* getStreamIconUrl() const { return streamInfo.iconUrl; }
 
   // Stream info setters
   void setStreamUrl(const char* url);
   void setStreamName(const char* name);
   void setStreamTitle(const char* title);
-  void setStreamIcyUrl(const char* icyUrl);
   void setStreamIconUrl(const char* iconUrl);
   void clearStreamInfo();
 
-  // Playlist getters
+  // Playlist getters (entries are read from SPIFFS on demand)
   const struct StreamInfo& getPlaylistItem(int index) const;
+  int findPlaylistUrl(const char* url) const;
+  void forEachPlaylistItem(const std::function<bool(int, const struct StreamInfo&)>& fn) const;
   Playlist* getPlaylist() const { return playlist; }
 
   // Playlist methods
   void loadPlaylist();
-  void savePlaylist();
-  void setPlaylistItem(int index, const char* name, const char* url);
-  void addPlaylistItem(const char* name, const char* url);
-  void removePlaylistItem(int index);
-  void clearPlaylist();
+  // Streaming replacement of the whole playlist (JSONL body)
+  bool beginPlaylistUpload();
+  void writePlaylistUpload(const uint8_t* data, size_t len);
+  bool endPlaylistUpload();
+  void abortPlaylistUpload();
+  const char* getPlaylistUploadError() const;
 
   // Audio control methods
   void startStream(const char* url = nullptr, const char* name = nullptr);
-  void stopStream();
+  void stopStream(bool notify = true);
 
   // Audio setup method
   Audio* setupAudioOutput();

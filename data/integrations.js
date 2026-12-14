@@ -7,8 +7,8 @@
 
 const AA_KEY_STORE = "aa_listen_key";
 const LAST_STORE = "last_station";
-const MAX_PLAYLIST = 20; // MAX_PLAYLIST_SIZE in firmware
-const MAX_URL = 128;     // StreamInfo.url size
+const MAX_PLAYLIST = MAX_PLAYLIST_SIZE; // MAX_PLAYLIST_SIZE in firmware (scripts.js)
+const MAX_URL = MAX_URL_LENGTH;         // StreamInfo.url size (scripts.js)
 const MAX_NAME = 95;     // StreamInfo.name size - 1
 
 // ---- AudioAddict ---------------------------------------------------------
@@ -121,15 +121,14 @@ async function bookmarkStation(s) {
   if (!s || !s.url) return showModal("Bookmark", "No station selected.");
   if (s.url.length > MAX_URL) return showModal("Bookmark", `URL longer than ${MAX_URL} characters.`);
   try {
-    const r = await fetch("/api/streams");
-    const list = r.ok ? await r.json() : [];
+    const list = await fetchStreams();
     if (list.some((x) => x.url === s.url)) return showModal("Bookmark", "Already in the playlist.");
     if (list.length >= MAX_PLAYLIST) return showModal("Bookmark", `Playlist is full (${MAX_PLAYLIST}).`);
     list.push({ name: s.name.slice(0, MAX_NAME), url: s.url });
     const w = await fetch("/api/streams", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "XMLHttpRequest" },
-      body: JSON.stringify(list),
+      headers: { "Content-Type": "application/x-ndjson", "X-Requested-With": "XMLHttpRequest" },
+      body: toJSONL(list),
     });
     const res = await w.json();
     if (res.status !== "success") throw new Error(res.message || "Save failed");

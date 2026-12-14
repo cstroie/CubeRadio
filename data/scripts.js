@@ -12,6 +12,9 @@
  * @type {number} treble - Current treble level (-6 to 6 dB)
  */
 let streams = [];
+// Limits mirrored from the firmware (MAX_PLAYLIST_SIZE, StreamInfo::url[256])
+const MAX_PLAYLIST_SIZE = 100;
+const MAX_URL_LENGTH = 255;
 let bass = 0;
 let mid = 0;
 let treble = 0;
@@ -60,6 +63,58 @@ function updateThemeToggle() {
 
 
 /**
+ * @brief Parse a JSON Lines playlist into an array of streams
+ * @param {string} text - One {"name","url"} object per line
+ * @returns {Array<Object>} Parsed stream objects (invalid lines are skipped)
+ */
+function parseJSONL(text) {
+  const items = [];
+  text.split("\n").forEach((line, i) => {
+    line = line.trim();
+    if (!line) {
+      return;
+    }
+    try {
+      const item = JSON.parse(line);
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        items.push(item);
+      } else {
+        console.warn(`Skipping playlist line ${i + 1}: not an object`);
+      }
+    } catch (e) {
+      console.warn(`Skipping invalid playlist line ${i + 1}`);
+    }
+  });
+  return items;
+}
+
+/**
+ * @brief Serialize streams as a JSON Lines playlist
+ * @param {Array<Object>} items - Stream objects with name and url
+ * @returns {string} JSONL text; an empty playlist is a single blank line,
+ * because the device rejects an empty request body
+ */
+function toJSONL(items) {
+  if (!items.length) {
+    return "\n";
+  }
+  return items.map((s) => JSON.stringify({ name: s.name, url: s.url })).join("\n") + "\n";
+}
+
+/**
+ * @brief Fetch the playlist from the device
+ * @returns {Promise<Array<Object>>} Stream objects; line N is playlist index N
+ */
+async function fetchStreams() {
+  const response = await fetch("/api/streams");
+  console.log("Loading streams from /api/streams ...", response.status);
+  if (!response.ok) {
+    throw new Error(`${response.status} ${response.statusText}`);
+  }
+  return parseJSONL(await response.text());
+}
+
+/**
  * @brief Load streams from the server
  * @description Fetches the playlist from the server and updates the UI
  * Shows loading states and handles errors appropriately
@@ -91,17 +146,7 @@ async function loadStreams() {
   }
   // Try to get the streams from API
   try {
-    const response = await fetch("/api/streams");
-    console.log("Loading streams from /api/streams ...", response.status);
-    if (!response.ok) {
-        throw new Error(`${response.statusText}`);
-    }
-    const data = await response.json();
-    // Validate that we received an array
-    if (!Array.isArray(data)) {
-      throw new Error("Invalid response format from server: expected array",);
-    }
-    streams = data;
+    streams = await fetchStreams();
     console.log("Loaded streams:", streams);
     // In homepage, populate the select element
     if (select) {
@@ -150,7 +195,7 @@ async function loadStreams() {
  * name and URL properties.
  *
  * The function performs validation on both names (max 96 chars) and URLs
- * (must be valid HTTP/HTTPS URLs, max 128 chars).
+ * (must be valid HTTP/HTTPS URLs, max 255 chars).
  *
  * @param {string} m3uContent - The raw M3U file content as a string
  * @returns {string} - JSON string representation of the playlist
@@ -197,7 +242,7 @@ function convertM3UToJSON(m3uContent) {
           currentName = currentName.substring(0, 93) + "...";
         }
 
-        if (line.length <= 128) {
+        if (line.length <= MAX_URL_LENGTH) {
           streams.push({
             name: currentName,
             url: line,
@@ -226,7 +271,7 @@ function convertM3UToJSON(m3uContent) {
  * #EXTINF metadata lines for each stream followed by the URL.
  *
  * The function performs validation on both names (max 96 chars) and URLs
- * (must be valid HTTP/HTTPS URLs, max 128 chars) and skips invalid entries.
+ * (must be valid HTTP/HTTPS URLs, max 255 chars) and skips invalid entries.
  *
  * @param {Array} jsonData - Array of stream objects with name and url properties
  * @returns {string} - M3U formatted playlist as a string
@@ -257,7 +302,7 @@ function convertJSONToM3U(jsonData) {
         }
 
         // Validate URL length
-        if (item.url.length > 128) {
+        if (item.url.length > MAX_URL_LENGTH) {
           console.warn("Skipping URL that exceeds maximum length:", item.url);
           return;
         }
@@ -285,7 +330,7 @@ function convertJSONToM3U(jsonData) {
  * name and URL properties.
  *
  * The function performs validation on both names (max 96 chars) and URLs
- * (must be valid HTTP/HTTPS URLs, max 128 chars).
+ * (must be valid HTTP/HTTPS URLs, max 255 chars).
  *
  * @param {string} plsContent - The raw PLS file content as a string
  * @returns {string} - JSON string representation of the playlist
@@ -348,7 +393,7 @@ function convertPLSToJSON(plsContent) {
           name = name.substring(0, 93) + "...";
         }
 
-        if (entry.url.length <= 128) {
+        if (entry.url.length <= MAX_URL_LENGTH) {
           streams.push({
             name: name,
             url: entry.url,
@@ -379,7 +424,7 @@ function convertPLSToJSON(plsContent) {
  * and File/Title entries for each stream.
  *
  * The function performs validation on both names (max 96 chars) and URLs
- * (must be valid HTTP/HTTPS URLs, max 128 chars) and skips invalid entries.
+ * (must be valid HTTP/HTTPS URLs, max 255 chars) and skips invalid entries.
  *
  * @param {Array} jsonData - Array of stream objects with name and url properties
  * @returns {string} - PLS formatted playlist as a string
@@ -405,7 +450,7 @@ function convertJSONToPLS(jsonData) {
         }
 
         // Validate URL length
-        if (item.url.length > 128) {
+        if (item.url.length > MAX_URL_LENGTH) {
           console.warn("Skipping URL that exceeds maximum length:", item.url);
           return;
         }
@@ -484,7 +529,7 @@ function validateStreamURL(url) {
     return false;
   }
   // Validate URL length
-  if (url.length > 128) {
+  if (url.length > MAX_URL_LENGTH) {
     return false;
   }
   return true;
@@ -504,44 +549,23 @@ function escapeHtml(unsafe) {
 /**
  * @brief Make a proxy request through the ESP32
  * @param {string} url - Target URL to request
- * @param {Object} options - Fetch options (method, headers, body, etc.)
+ * @param {Object} options - Fetch options (only headers are used; the proxy is GET only)
  * @returns {Promise<Response>} - Fetch response
  */
 async function proxyFetch(url, options = {}) {
-  // Replace HTTPS with HTTP since the proxy crashes on SSL
+  // The device proxy only fetches plain HTTP (TLS needs more heap than the
+  // radio can spare), so downgrade HTTPS URLs
   let httpUrl = url;
-  if (url.startsWith('https://')) {
-    httpUrl = 'http://' + url.substring(8);
+  if (url.startsWith("https://")) {
+    httpUrl = "http://" + url.substring(8);
   }
-  
   const proxyUrl = `/api/proxy?url=${encodeURIComponent(httpUrl)}`;
-  
-  // Only support GET and POST methods
-  const method = options.method || 'GET';
-  if (method !== 'GET' && method !== 'POST') {
-    throw new Error('Only GET and POST methods are supported');
-  }
-  
-  // Prepare the request options for the proxy
-  const proxyOptions = {
-    method: method,
-    headers: {
-      'X-Requested-With': 'XMLHttpRequest',
-      ...options.headers
-    }
-  };
-  
-  // Add body for POST requests
-  if (method === 'POST' && options.body) {
-    proxyOptions.headers['Content-Type'] = options.headers?.['Content-Type'] || 'application/json';
-    proxyOptions.body = options.body;
-  }
-  
-  // Make the request
   return fetch(proxyUrl, {
-    method: method,
-    headers: proxyOptions.headers,
-    body: method === 'POST' ? proxyOptions.body : undefined
+    method: "GET",
+    headers: {
+      "X-Requested-With": "XMLHttpRequest",
+      ...options.headers,
+    },
   });
 }
 

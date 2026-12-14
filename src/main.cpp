@@ -23,7 +23,9 @@
 #include "rotary.h"
 #include "player.h"
 #include "playlist.h"
+#ifndef DISABLE_TOUCH
 #include "touch.h"
+#endif
 
 // Spleen fonts https://www.onlinewebfonts.com/icon
 #include "Spleen6x12.h" 
@@ -31,6 +33,7 @@
 #include "Spleen16x32.h"
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
+#include <stdarg.h>
 
 
 // Global variables definitions
@@ -41,7 +44,6 @@ WebServer server(80);
 WebSocketsServer webSocket(81);
 WiFiServer mpdServer(6600);
 const char* BUILD_TIME = __DATE__ "T" __TIME__"Z";
-String previousStatus = "";
 
 
 
@@ -54,12 +56,16 @@ TaskHandle_t audioTaskHandle = NULL;
 Player player;
  
 // Touch buttons
+#ifndef DISABLE_TOUCH
 TouchButton* touchPlay = nullptr;
 TouchButton* touchNext = nullptr;
 TouchButton* touchPrev = nullptr;
+#endif
 
 // Flag to indicate board button press
 static volatile bool boardButtonPressed = false;
+// Flag set by audio callbacks (core 0) to request display+status update on core 1
+static volatile bool pendingCallbackUpdate = false;
 
 // MPD Interface instance
 MPDInterface mpdInterface(mpdServer, player);
@@ -97,10 +103,9 @@ void audio_showstreamtitle(const char *info) {
   if (info && strlen(info) > 0) {
     Serial.print("Stream title: ");
     Serial.println(info);
-    // Update stream title if it has changed
     if (strcmp(player.getStreamTitle(), info) != 0) {
       player.setStreamTitle(info);
-      sendStatusToClients();
+      pendingCallbackUpdate = true;
     }
   }
 }
@@ -114,10 +119,9 @@ void audio_showstation(const char *info) {
   if (info && strlen(info) > 0) {
     Serial.print("Station name: ");
     Serial.println(info);
-    // Update current stream name if it has changed and we're not already using a custom name
     if (strcmp(player.getStreamName(), info) != 0) {
       player.setStreamName(info);
-      sendStatusToClients();
+      pendingCallbackUpdate = true;
     }
   }
 }
@@ -131,11 +135,10 @@ void audio_bitrate(const char *info) {
   if (info && strlen(info) > 0) {
     Serial.print("Bitrate: ");
     Serial.println(info);
-    // Convert string to integer bitrate and convert to kbps (divide by 1000)
     int newBitrate = atoi(info) / 1000;
-    // Update bitrate if it has changed
     if (newBitrate > 0 && newBitrate != player.getBitrate()) {
       player.setBitrate(newBitrate);
+      pendingCallbackUpdate = true;
     }
   }
 }
@@ -146,32 +149,36 @@ void audio_bitrate(const char *info) {
  * @param info Pointer to the audio information
  */
 void audio_info(const char *info) {
-  if (info && strlen(info) > 0) {
-    Serial.print("Audio Info: ");
-    Serial.println(info);
-    // Check if the info contains StreamUrl=
-    String infoStr = String(info);
-    if (infoStr.startsWith("StreamUrl=")) {
-      // Extract the URL part after "StreamUrl="
-      String urlPart = infoStr.substring(10); // Skip "StreamUrl="
-      // Remove quotes or double quotes if present
-      if (urlPart.startsWith("\"") && urlPart.endsWith("\"") && urlPart.length() >= 2) {
-        urlPart = urlPart.substring(1, urlPart.length() - 1);
-      } else if (urlPart.startsWith("'") && urlPart.endsWith("'") && urlPart.length() >= 2) {
-        urlPart = urlPart.substring(1, urlPart.length() - 1);
-      }
-      // Check if the URL ends with common image extensions
-      if (urlPart.endsWith(".png") ||
-          urlPart.endsWith(".jpg") ||
-          urlPart.endsWith(".jpeg") ||
-          urlPart.endsWith(".ico")) {
-        // Store the cover image URL
-        player.setStreamIconUrl(urlPart.c_str());
-        Serial.print("Cover image URL: ");
-        Serial.println(player.getStreamIconUrl());
-        // Notify clients of the new cover image
-        sendStatusToClients();
-      }
+  if (!info || strlen(info) == 0) return;
+  Serial.print("Audio Info: ");
+  Serial.println(info);
+  // Parse StreamUrl= without heap-allocating String objects
+  if (strncmp(info, "StreamUrl=", 10) == 0) {
+    const char* urlPart = info + 10;
+    size_t len = strlen(urlPart);
+    // Strip surrounding quotes (single or double)
+    if (len >= 2 &&
+        ((urlPart[0] == '"' && urlPart[len - 1] == '"') ||
+         (urlPart[0] == '\'' && urlPart[len - 1] == '\''))) {
+      urlPart++;
+      len -= 2;
+    }
+    // Check for image extensions by inspecting the tail
+    bool isImage = (len > 4) &&
+      (strncasecmp(urlPart + len - 4, ".png",  4) == 0 ||
+       strncasecmp(urlPart + len - 4, ".jpg",  4) == 0 ||
+       strncasecmp(urlPart + len - 4, ".ico",  4) == 0 ||
+       (len > 5 && strncasecmp(urlPart + len - 5, ".jpeg", 5) == 0));
+    if (isImage) {
+      // Copy into a null-terminated buffer (urlPart may not be null-terminated after advancing)
+      char iconUrl[256];
+      size_t copy = (len < sizeof(iconUrl) - 1) ? len : sizeof(iconUrl) - 1;
+      strncpy(iconUrl, urlPart, copy);
+      iconUrl[copy] = '\0';
+      player.setStreamIconUrl(iconUrl);
+      Serial.print("Cover image URL: ");
+      Serial.println(player.getStreamIconUrl());
+      pendingCallbackUpdate = true;
     }
   }
 }
@@ -183,9 +190,10 @@ void audio_info(const char *info) {
  */
 void audio_icyurl(const char *info) {
   if (info && strlen(info) > 0) {
+    // Only logged: nothing on the device or in the web UI uses the station
+    // homepage, so it is not kept in RAM
     Serial.print("ICY URL: ");
     Serial.println(info);
-    player.setStreamIcyUrl(info);
   }
 }
 
@@ -213,6 +221,36 @@ void audio_id3data(const char *info) {
   }
 }
 
+void audio_eof_stream(const char *info) {
+  Serial.print("Stream ended: ");
+  Serial.println(info ? info : "");
+  // Accumulate play time while still on core 0 (all atomic ops)
+  if (player.getPlayStartTime() > 0) {
+    player.addPlayTime((millis() - player.getPlayStartTime()) / 1000);
+    player.setPlayStartTime(0);
+    player.setDirty();
+  }
+  player.setPlaying(false);
+  if (config.led_pin >= 0) digitalWrite(config.led_pin, LOW);
+  // Defer display/WebSocket update to main loop (core 1)
+  pendingCallbackUpdate = true;
+}
+
+void audio_error_on_connect(const char *info) {
+  Serial.print("Audio connection error: ");
+  Serial.println(info ? info : "");
+  // Accumulate play time like audio_eof_stream does, so a stale
+  // playStartTime can't inflate totalPlayTime later
+  if (player.getPlayStartTime() > 0) {
+    player.addPlayTime((millis() - player.getPlayStartTime()) / 1000);
+    player.setPlayStartTime(0);
+    player.setDirty();
+  }
+  player.setPlaying(false);
+  if (config.led_pin >= 0) digitalWrite(config.led_pin, LOW);
+  pendingCallbackUpdate = true;
+}
+
 
 /**
  * @brief Read JSON file from SPIFFS
@@ -222,7 +260,7 @@ void audio_id3data(const char *info) {
  * @param doc JsonDocument to populate with parsed data
  * @return true if successful, false otherwise
  */
-bool readJsonFile(const char* filename, size_t maxFileSize, DynamicJsonDocument& doc) {
+bool readJsonFile(const char* filename, size_t maxFileSize, JsonDocument& doc) {
   // Check if the file exists
   if (!SPIFFS.exists(filename)) {
     Serial.printf("JSON file not found: %s\n", filename);
@@ -247,24 +285,9 @@ bool readJsonFile(const char* filename, size_t maxFileSize, DynamicJsonDocument&
     file.close();
     return false;
   }
-  // Allocate buffer for file content
-  std::unique_ptr<char[]> buf(new char[size + 1]);
-  if (!buf) {
-    Serial.printf("Error: Failed to allocate memory for JSON file: %s\n", filename);
-    file.close();
-    return false;
-  }
-  // Read the file content
-  if (file.readBytes(buf.get(), size) != size) {
-    Serial.printf("Failed to read JSON file: %s\n", filename);
-    file.close();
-    return false;
-  }
-  // Null-terminate the buffer
-  buf[size] = '\0';
+  // Parse straight from the file: no intermediate copy of its content
+  DeserializationError error = deserializeJson(doc, file);
   file.close();
-  // Parse the JSON document
-  DeserializationError error = deserializeJson(doc, buf.get());
   if (error) {
     Serial.printf("Failed to parse JSON file %s: %s\n", filename, error.c_str());
     return false;
@@ -280,7 +303,7 @@ bool readJsonFile(const char* filename, size_t maxFileSize, DynamicJsonDocument&
  * @param doc JsonDocument to serialize
  * @return true if successful, false otherwise
  */
-bool writeJsonFile(const char* filename, DynamicJsonDocument& doc) {
+bool writeJsonFile(const char* filename, JsonDocument& doc) {
   // Create backup of existing file
   String backupFilename = String(filename) + ".bak";
   if (SPIFFS.exists(filename)) {
@@ -288,7 +311,8 @@ bool writeJsonFile(const char* filename, DynamicJsonDocument& doc) {
       SPIFFS.remove(backupFilename);
     }
     if (!SPIFFS.rename(filename, backupFilename)) {
-      Serial.printf("Warning: Failed to create backup of %s\n", filename);
+      Serial.printf("Error: Failed to create backup of %s, aborting write\n", filename);
+      return false;
     }
   }
   // Open the file for writing
@@ -307,12 +331,17 @@ bool writeJsonFile(const char* filename, DynamicJsonDocument& doc) {
   }
   // Serialize the JSON document to the file
   size_t bytesWritten = serializeJson(doc, file);
-  if (bytesWritten == 0) {
-    Serial.printf("Failed to write JSON to file: %s\n", filename);
-    file.close();
+  file.close();
+  // Check for write failure: empty doc intentionally produces "{}" or "[]" (≥2 bytes),
+  // so bytesWritten == 0 reliably means the stream errored before writing anything.
+  // A partial write (disk full mid-stream) produces a truncated file — detect it by
+  // comparing written bytes against a fresh measureJson() result.
+  if (bytesWritten == 0 || bytesWritten != measureJson(doc)) {
+    Serial.printf("Failed to write JSON to file: %s (wrote %u of %u bytes)\n",
+                  filename, bytesWritten, measureJson(doc));
     // Try to restore from backup
     if (SPIFFS.exists(backupFilename)) {
-      SPIFFS.remove(filename); // Remove the failed file
+      SPIFFS.remove(filename); // Remove the failed/partial file
       if (SPIFFS.rename(backupFilename, filename)) {
         Serial.printf("Restored %s from backup\n", filename);
       } else {
@@ -321,7 +350,6 @@ bool writeJsonFile(const char* filename, DynamicJsonDocument& doc) {
     }
     return false;
   }
-  file.close();
   // Remove backup file after successful save
   if (SPIFFS.exists(backupFilename)) {
     SPIFFS.remove(backupFilename);
@@ -343,7 +371,7 @@ void sendJsonResponse(const String& status, const String& message, int code = -1
     code = (status == "success") ? 200 : 400;
   }
   // Create JSON response
-  DynamicJsonDocument doc(256);
+  JsonDocument doc;
   doc["status"] = status;
   doc["message"] = message;
   String json;
@@ -351,6 +379,83 @@ void sendJsonResponse(const String& status, const String& message, int code = -1
   server.send(code, "application/json", json);
 }
 
+
+// Request bodies are spooled here instead of being held in RAM
+#define BODY_TMP_FILE "/body.tmp"
+static File spoolFile;
+static size_t spoolBytes = 0;
+static size_t spoolLimit = 0;
+static bool spoolOverflow = false;
+
+/**
+ * @brief Raw upload callback that spools a request body to SPIFFS
+ * @details Without it WebServer holds the body twice (its read buffer and the
+ * "plain" String) before it is parsed. The body is written to BODY_TMP_FILE
+ * and parsed from there by parseSpooledBody().
+ * @param maxSize Larger bodies are discarded and rejected with 413
+ */
+void spoolRequestBody(size_t maxSize) {
+  // Multipart form uploads reach this callback too, but without a raw buffer
+  String contentType = server.header("Content-Type");
+  contentType.toLowerCase();
+  if (contentType.startsWith("multipart/")) return;
+  HTTPRaw& raw = server.raw();
+  switch (raw.status) {
+    case RAW_START:
+      if (spoolFile) spoolFile.close();
+      spoolBytes = 0;
+      spoolLimit = maxSize;
+      spoolOverflow = false;
+      spoolFile = SPIFFS.open(BODY_TMP_FILE, "w");
+      break;
+    case RAW_WRITE:
+      spoolBytes += raw.currentSize;
+      if (spoolBytes > spoolLimit) {
+        spoolOverflow = true;
+      } else if (spoolFile) {
+        spoolFile.write(raw.buf, raw.currentSize);
+      }
+      break;
+    case RAW_END:
+      if (spoolFile) spoolFile.close();
+      break;
+    case RAW_ABORTED:
+      if (spoolFile) spoolFile.close();
+      SPIFFS.remove(BODY_TMP_FILE);
+      spoolBytes = 0;
+      break;
+  }
+}
+
+/**
+ * @brief Parse the spooled request body
+ * @details Sends the error response itself when the body is missing, too
+ * large or not valid JSON. The spool file is always removed.
+ * @param doc Receives the parsed body
+ * @return true if doc holds the parsed body
+ */
+bool parseSpooledBody(JsonDocument& doc) {
+  bool ok = false;
+  if (spoolOverflow) {
+    sendJsonResponse("error", "Request body too large", 413);
+  } else if (spoolBytes == 0 || !SPIFFS.exists(BODY_TMP_FILE)) {
+    sendJsonResponse("error", "Missing JSON data");
+  } else {
+    File file = SPIFFS.open(BODY_TMP_FILE, "r");
+    DeserializationError error = file ? deserializeJson(doc, file)
+                                      : DeserializationError(DeserializationError::InvalidInput);
+    if (file) file.close();
+    if (error) {
+      sendJsonResponse("error", "Invalid JSON");
+    } else {
+      ok = true;
+    }
+  }
+  if (SPIFFS.exists(BODY_TMP_FILE)) SPIFFS.remove(BODY_TMP_FILE);
+  spoolBytes = 0;
+  spoolOverflow = false;
+  return ok;
+}
 
 /**
  * @brief Handle WiFi configuration API request
@@ -361,7 +466,7 @@ void handleWiFiConfig() {
   // Yield to other tasks before processing
   yield();
   // Create JSON document with appropriate size
-  DynamicJsonDocument doc(1024);
+  JsonDocument doc;
   // Create JSON array
   JsonArray array = doc.to<JsonArray>();
   // Populate JSON array with configured network SSIDs
@@ -389,21 +494,21 @@ void handleWiFiScan() {
   // Yield to other tasks before processing
   yield();
   // Create JSON document with appropriate size
-  DynamicJsonDocument doc(2048);
+  JsonDocument doc;
   // Scan for available networks
   int n = WiFi.scanNetworks();
   yield();
   // Add available networks
-  JsonArray networks = doc.createNestedArray("networks");
+  JsonArray networks = doc["networks"].to<JsonArray>();
   for (int i = 0; i < n; ++i) {
-    JsonObject network = networks.createNestedObject();
+    JsonObject network = networks.add<JsonObject>();
     network["ssid"] = WiFi.SSID(i);
     network["rssi"] = WiFi.RSSI(i);
     // Yield to other tasks during long operations
     yield();
   }
   // Add configured networks
-  JsonArray configured = doc.createNestedArray("configured");
+  JsonArray configured = doc["configured"].to<JsonArray>();
   for (int i = 0; i < wifiNetworkCount; i++) {
     configured.add(String(ssid[i]));
     // Yield to other tasks during long operations
@@ -425,38 +530,34 @@ void handleWiFiScan() {
  * It supports both single network and multiple network configurations
  */
 void handleWiFiSave() {
-  if (!server.hasArg("plain")) {
-    sendJsonResponse("error", "Missing JSON data");
+  // Body was spooled to SPIFFS (max 2 KB) by spoolRequestBody()
+  JsonDocument doc;
+  if (!parseSpooledBody(doc)) return;
+  // A non-array body would skip the parse loop below and commit an empty
+  // list, silently erasing every saved network
+  if (!doc.is<JsonArray>()) {
+    sendJsonResponse("error", "JSON root must be an array");
     return;
   }
-  // Parse JSON data
-  String json = server.arg("plain");
-  DynamicJsonDocument doc(2048);  // Increased size for array format
-  DeserializationError error = deserializeJson(doc, json);
-  // Check for errors
-  if (error) {
-    sendJsonResponse("error", "Invalid JSON");
-    return;
-  }
-  
+
   // Load existing credentials to preserve passwords when not provided
   char existingSsid[MAX_WIFI_NETWORKS][64] = {""};
   char existingPassword[MAX_WIFI_NETWORKS][64] = {""};
   int existingNetworkCount = 0;
   
   // Parse existing JSON file
-  DynamicJsonDocument existingDoc(2048);
+  JsonDocument existingDoc;
   if (readJsonFile("/wifi.json", 2048, existingDoc) && existingDoc.is<JsonArray>()) {
     JsonArray existingNetworks = existingDoc.as<JsonArray>();
     for (JsonObject existingNetwork : existingNetworks) {
       if (existingNetworkCount >= MAX_WIFI_NETWORKS) break;
-      if (existingNetwork.containsKey("ssid")) {
+      if (!existingNetwork["ssid"].isNull()) {
         const char* ssidValue = existingNetwork["ssid"];
         if (ssidValue) {
           strncpy(existingSsid[existingNetworkCount], ssidValue, sizeof(existingSsid[existingNetworkCount]) - 1);
           existingSsid[existingNetworkCount][sizeof(existingSsid[existingNetworkCount]) - 1] = '\0';
         }
-        if (existingNetwork.containsKey("password")) {
+        if (!existingNetwork["password"].isNull()) {
           const char* pwdValue = existingNetwork["password"];
           if (pwdValue) {
             strncpy(existingPassword[existingNetworkCount], pwdValue, sizeof(existingPassword[existingNetworkCount]) - 1);
@@ -472,51 +573,58 @@ void handleWiFiSave() {
     }
   }
   
+  // Parse the new networks into local buffers first, so a validation error
+  // mid-array cannot leave the global credentials half-overwritten
+  char newSsid[MAX_WIFI_NETWORKS][64] = {""};
+  char newPassword[MAX_WIFI_NETWORKS][64] = {""};
+  int newNetworkCount = 0;
   // Handle the new JSON array format [{"ssid": "name", "password": "pass"}, ...]
-  wifiNetworkCount = 0;
   if (doc.is<JsonArray>()) {
     JsonArray networks = doc.as<JsonArray>();
     for (JsonObject network : networks) {
-      if (wifiNetworkCount >= MAX_WIFI_NETWORKS) break;
+      if (newNetworkCount >= MAX_WIFI_NETWORKS) break;
       // Handle required SSID
-      if (network.containsKey("ssid")) {
+      if (!network["ssid"].isNull()) {
         const char* ssidValue = network["ssid"];
-        if (ssidValue && strlen(ssidValue) > 0 && strlen(ssidValue) < sizeof(ssid[wifiNetworkCount])) {
-          strncpy(ssid[wifiNetworkCount], ssidValue, sizeof(ssid[wifiNetworkCount]) - 1);
-          ssid[wifiNetworkCount][sizeof(ssid[wifiNetworkCount]) - 1] = '\0';
+        if (ssidValue && strlen(ssidValue) > 0 && strlen(ssidValue) < sizeof(newSsid[newNetworkCount])) {
+          strncpy(newSsid[newNetworkCount], ssidValue, sizeof(newSsid[newNetworkCount]) - 1);
+          newSsid[newNetworkCount][sizeof(newSsid[newNetworkCount]) - 1] = '\0';
         } else {
           sendJsonResponse("error", "Invalid SSID");
           return;
         }
         // Handle optional password
-        if (network.containsKey("password")) {
+        if (!network["password"].isNull()) {
           // Use provided password
           const char* pwdValue = network["password"];
-          if (pwdValue && strlen(pwdValue) < sizeof(password[wifiNetworkCount])) {
-            strncpy(password[wifiNetworkCount], pwdValue, sizeof(password[wifiNetworkCount]) - 1);
-            password[wifiNetworkCount][sizeof(password[wifiNetworkCount]) - 1] = '\0';
+          if (pwdValue && strlen(pwdValue) < sizeof(newPassword[newNetworkCount])) {
+            strncpy(newPassword[newNetworkCount], pwdValue, sizeof(newPassword[newNetworkCount]) - 1);
+            newPassword[newNetworkCount][sizeof(newPassword[newNetworkCount]) - 1] = '\0';
           } else {
-            password[wifiNetworkCount][0] = '\0';
+            newPassword[newNetworkCount][0] = '\0';
           }
         } else {
           // Look for existing password for this SSID
-          bool found = false;
           for (int i = 0; i < existingNetworkCount; i++) {
             if (strcmp(existingSsid[i], ssidValue) == 0) {
-              strncpy(password[wifiNetworkCount], existingPassword[i], sizeof(password[wifiNetworkCount]) - 1);
-              password[wifiNetworkCount][sizeof(password[wifiNetworkCount]) - 1] = '\0';
-              found = true;
+              strncpy(newPassword[newNetworkCount], existingPassword[i], sizeof(newPassword[newNetworkCount]) - 1);
+              newPassword[newNetworkCount][sizeof(newPassword[newNetworkCount]) - 1] = '\0';
               break;
             }
           }
-          if (!found) {
-            password[wifiNetworkCount][0] = '\0';
-          }
         }
         // Increment network count
-        wifiNetworkCount++;
+        newNetworkCount++;
       }
     }
+  }
+  // All entries valid — commit to the global credentials
+  wifiNetworkCount = newNetworkCount;
+  for (int i = 0; i < newNetworkCount; i++) {
+    strncpy(ssid[i], newSsid[i], sizeof(ssid[i]) - 1);
+    ssid[i][sizeof(ssid[i]) - 1] = '\0';
+    strncpy(password[i], newPassword[i], sizeof(password[i]) - 1);
+    password[i][sizeof(password[i]) - 1] = '\0';
   }
   // Save updated credentials to SPIFFS
   saveWiFiCredentials();
@@ -533,7 +641,7 @@ void handleWiFiStatus() {
   // Yield to other tasks before processing
   yield();
   // Create JSON document with appropriate size
-  DynamicJsonDocument doc(256);
+  JsonDocument doc;
   // Add connection status
   if (WiFi.status() == WL_CONNECTED) {
     doc["connected"] = true;
@@ -559,19 +667,20 @@ void handleWiFiStatus() {
  */
 void loadWiFiCredentials() {
   // Parse the JSON document
-  DynamicJsonDocument doc(2048);  // Increased size for array format
+  JsonDocument doc;
   if (!readJsonFile("/wifi.json", 2048, doc)) {
     return;
   }
+  // Reset count before parsing so stale data from a previous load isn't left behind
+  wifiNetworkCount = 0;
   // Handle the JSON array format [{"ssid": "name", "password": "pass"}, ...]
   if (doc.is<JsonArray>()) {
     JsonArray networks = doc.as<JsonArray>();
-    wifiNetworkCount = 0;
     // Iterate through each network object
     for (JsonObject network : networks) {
       if (wifiNetworkCount >= MAX_WIFI_NETWORKS) break;
       // Check if SSID exists
-      if (network.containsKey("ssid")) {
+      if (!network["ssid"].isNull()) {
         const char* ssidValue = network["ssid"];
         if (ssidValue) {
           strncpy(ssid[wifiNetworkCount], ssidValue, sizeof(ssid[wifiNetworkCount]) - 1);
@@ -580,7 +689,7 @@ void loadWiFiCredentials() {
           ssid[wifiNetworkCount][0] = '\0';
         }
         // Check if password exists
-        if (network.containsKey("password")) {
+        if (!network["password"].isNull()) {
           const char* pwdValue = network["password"];
           if (pwdValue) {
             strncpy(password[wifiNetworkCount], pwdValue, sizeof(password[wifiNetworkCount]) - 1);
@@ -609,11 +718,11 @@ void loadWiFiCredentials() {
  * It stores networks in the new JSON array format.
  */
 void saveWiFiCredentials() {
-  DynamicJsonDocument doc(2048); // Increased size for array format
+  JsonDocument doc;
   JsonArray networks = doc.to<JsonArray>();
   // Save networks in the JSON array format [{"ssid": "name", "password": "pass"}, ...]
   for (int i = 0; i < wifiNetworkCount; i++) {
-    JsonObject network = networks.createNestedObject();
+    JsonObject network = networks.add<JsonObject>();
     network["ssid"] = ssid[i];
     if (strlen(password[i]) > 0) {
       network["password"] = password[i];
@@ -633,25 +742,25 @@ void saveWiFiCredentials() {
  * Helper function to extract configuration values from a JSON document
  * @param doc Reference to the JSON document to extract from
  */
-void extractConfigFromJson(DynamicJsonDocument& doc) {
-  if (doc.containsKey("i2s_dout")) config.i2s_dout = doc["i2s_dout"];
-  if (doc.containsKey("i2s_bclk")) config.i2s_bclk = doc["i2s_bclk"];
-  if (doc.containsKey("i2s_lrc")) config.i2s_lrc = doc["i2s_lrc"];
-  if (doc.containsKey("led_pin")) config.led_pin = doc["led_pin"];
-  if (doc.containsKey("rotary_clk")) config.rotary_clk = doc["rotary_clk"];
-  if (doc.containsKey("rotary_dt")) config.rotary_dt = doc["rotary_dt"];
-  if (doc.containsKey("rotary_sw")) config.rotary_sw = doc["rotary_sw"];
-  if (doc.containsKey("board_button")) config.board_button = doc["board_button"];
-  if (doc.containsKey("display_sda")) config.display_sda = doc["display_sda"];
-  if (doc.containsKey("display_scl")) config.display_scl = doc["display_scl"];
-  if (doc.containsKey("display_type")) config.display_type = doc["display_type"];
-  if (doc.containsKey("display_address")) config.display_address = doc["display_address"];
-  if (doc.containsKey("display_timeout")) config.display_timeout = doc["display_timeout"];
-  if (doc.containsKey("touch_play")) config.touch_play = doc["touch_play"];
-  if (doc.containsKey("touch_next")) config.touch_next = doc["touch_next"];
-  if (doc.containsKey("touch_prev")) config.touch_prev = doc["touch_prev"];
-  if (doc.containsKey("touch_threshold")) config.touch_threshold = doc["touch_threshold"];
-  if (doc.containsKey("touch_debounce")) config.touch_debounce = doc["touch_debounce"];
+void extractConfigFromJson(JsonDocument& doc) {
+  if (!doc["i2s_dout"].isNull()) config.i2s_dout = doc["i2s_dout"];
+  if (!doc["i2s_bclk"].isNull()) config.i2s_bclk = doc["i2s_bclk"];
+  if (!doc["i2s_lrc"].isNull()) config.i2s_lrc = doc["i2s_lrc"];
+  if (!doc["led_pin"].isNull()) config.led_pin = doc["led_pin"];
+  if (!doc["rotary_clk"].isNull()) config.rotary_clk = doc["rotary_clk"];
+  if (!doc["rotary_dt"].isNull()) config.rotary_dt = doc["rotary_dt"];
+  if (!doc["rotary_sw"].isNull()) config.rotary_sw = doc["rotary_sw"];
+  if (!doc["board_button"].isNull()) config.board_button = doc["board_button"];
+  if (!doc["display_sda"].isNull()) config.display_sda = doc["display_sda"];
+  if (!doc["display_scl"].isNull()) config.display_scl = doc["display_scl"];
+  if (!doc["display_type"].isNull()) config.display_type = doc["display_type"];
+  if (!doc["display_address"].isNull()) config.display_address = doc["display_address"];
+  if (!doc["display_timeout"].isNull()) config.display_timeout = doc["display_timeout"];
+  if (!doc["touch_play"].isNull()) config.touch_play = doc["touch_play"];
+  if (!doc["touch_next"].isNull()) config.touch_next = doc["touch_next"];
+  if (!doc["touch_prev"].isNull()) config.touch_prev = doc["touch_prev"];
+  if (!doc["touch_threshold"].isNull()) config.touch_threshold = doc["touch_threshold"];
+  if (!doc["touch_debounce"].isNull()) config.touch_debounce = doc["touch_debounce"];
 }
 
 /**
@@ -659,7 +768,7 @@ void extractConfigFromJson(DynamicJsonDocument& doc) {
  * Helper function to fill a JSON document with configuration values
  * @param doc Reference to the JSON document to populate
  */
-void populateConfigJson(DynamicJsonDocument& doc) {
+void populateConfigJson(JsonDocument& doc) {
   doc["i2s_dout"] = config.i2s_dout;
   doc["i2s_bclk"] = config.i2s_bclk;
   doc["i2s_lrc"] = config.i2s_lrc;
@@ -686,7 +795,7 @@ void populateConfigJson(DynamicJsonDocument& doc) {
  */
 void loadConfig() {
   // Parse the JSON document
-  DynamicJsonDocument doc(1024);
+  JsonDocument doc;
   // Initialize config with default values
   config.i2s_dout = DEFAULT_I2S_DOUT;
   config.i2s_bclk = DEFAULT_I2S_BCLK;
@@ -709,8 +818,7 @@ void loadConfig() {
   // Read configuration from SPIFFS
   if (!readJsonFile("/config.json", 1024, doc)) {
     Serial.println("Config file not found, using defaults");
-    // Save the default configuration to file
-    saveConfig();
+    // Defaults are saved by setup() after display_type is validated
   } else {
     // Load configuration values, using defaults for missing values
     extractConfigFromJson(doc);
@@ -725,7 +833,7 @@ void loadConfig() {
  */
 void saveConfig() {
   // Create a JSON document
-  DynamicJsonDocument doc(1024);
+  JsonDocument doc;
   populateConfigJson(doc);
   // Save the JSON document to SPIFFS using helper function
   if (writeJsonFile("/config.json", doc)) {
@@ -744,11 +852,11 @@ void handleGetConfig() {
   // Yield to other tasks before processing
   yield();
   // Create JSON document with appropriate size
-  DynamicJsonDocument doc(1024);
+  JsonDocument doc;
   // Populate JSON document with configuration values
   populateConfigJson(doc);
   // Add display types information
-  JsonArray displays = doc.createNestedArray("displays");
+  JsonArray displays = doc["displays"].to<JsonArray>();
   for (int i = 0; i < getDisplayTypeCount(); i++) {
     const char* displayName = getDisplayTypeName(i);
     if (displayName) {
@@ -777,7 +885,12 @@ void handlePostConfig() {
   }
   // Parse the JSON data
   String jsonData = server.arg("plain");
-  DynamicJsonDocument doc(1024);
+  JsonDocument doc;
+  // Reject oversized bodies (JsonDocument grows unbounded)
+  if (jsonData.length() > 1024) {
+    sendJsonResponse("error", "Request body too large", 413);
+    return;
+  }
   DeserializationError error = deserializeJson(doc, jsonData);
   // Check for JSON parsing errors
   if (error) {
@@ -799,13 +912,47 @@ void handlePostConfig() {
  * Handles audio streaming on core 0
  * @param pvParameters Task parameters (not used)
  */
+// Cooperative pause handshake: the Audio object is not thread-safe, so core 1
+// must not call connecttohost()/stopSong() while audio->loop() runs on core 0.
+// The task parks itself at a safe point (between loop() calls) when asked.
+static volatile bool audioTaskPauseRequested = false;
+static volatile bool audioTaskParked = false;
+
 void audioTask(void *pvParameters) {
   while (true) {
+    if (audioTaskPauseRequested) {
+      // Park at a safe point until the pause is released
+      audioTaskParked = true;
+      vTaskDelay(1);
+      continue;
+    }
+    audioTaskParked = false;
     // Process audio streaming with error handling
     player.handleAudio();
     // Add a small yield to prevent interrupt blocking
     vTaskDelay(1);  // Better than delay() for FreeRTOS tasks
   }
+}
+
+/**
+ * @brief Pause the audio task at a safe point
+ * Blocks (up to ~100 ms) until the task has parked between loop() calls,
+ * so the caller can safely mutate the Audio object from core 1.
+ */
+void pauseAudioTask() {
+  if (audioTaskHandle == NULL) return;
+  audioTaskPauseRequested = true;
+  // Wait for the task to acknowledge; audio->loop() takes a few ms at most
+  for (int i = 0; i < 100 && !audioTaskParked; i++) {
+    delay(1);
+  }
+}
+
+/**
+ * @brief Resume the audio task after pauseAudioTask()
+ */
+void resumeAudioTask() {
+  audioTaskPauseRequested = false;
 }
 
 
@@ -814,7 +961,7 @@ void audioTask(void *pvParameters) {
  * @brief Interrupt service routine for board button
  * Sets a flag when the board button is pressed
  */
-void boardButtonISR() {
+void IRAM_ATTR boardButtonISR() {
   static unsigned long lastInterruptTime = 0;
   unsigned long interruptTime = millis();
   // Debounce the button press (ignore if less than 50ms since last press)
@@ -832,7 +979,7 @@ void boardButtonISR() {
 void handleBoardButton() {
   // Only handle board button if it's configured (not negative)
   // and not the same as rotary switch
-  if (config.board_button < 0 && config.board_button != config.rotary_sw) {
+  if (config.board_button < 0 || config.board_button == config.rotary_sw) {
     return;
   }
   // Check if button was pressed (detected by interrupt)
@@ -873,26 +1020,17 @@ void handleRotary() {
   int currentPosition = rotaryEncoder.getPosition();
   if (currentPosition != lastRotaryPosition) {
     int diff = currentPosition - lastRotaryPosition;
-    // Process the rotation
-    if (diff > 0) {
-      // Rotate clockwise - volume up or next item
-      if (player.isPlaying()) {
-        // If playing, increase volume by 1 (capped at 22)
-        player.setVolume(min(22, player.getVolume() + 1));
-        sendStatusToClients();  // Notify clients of status change
-      } else {
-        // If not playing, select next item in playlist
-        player.setPlaylistIndex(player.getNextPlaylistItem());
-      }
-    } else if (diff < 0) {
-      // Rotate counter-clockwise - volume down or previous item
-      if (player.isPlaying()) {
-        // If playing, decrease volume by 1 (capped at 0)
-        player.setVolume(max(0, player.getVolume() - 1));
-        sendStatusToClients();  // Notify clients of status change
-      } else {
-        // If not playing, select previous item in playlist
-        player.setPlaylistIndex(player.getPrevPlaylistItem());
+    // Apply the full rotation delta: several detents can accumulate between
+    // 150 ms main-loop ticks, and each one should count as a step
+    if (player.isPlaying()) {
+      // If playing, adjust volume by the delta (setVolume clamps to 0-22)
+      player.setVolume(player.getVolume() + diff);
+      sendStatusToClients();  // Notify clients of status change
+    } else {
+      // If not playing, move the playlist selection one step per detent
+      for (int i = 0; i < abs(diff); i++) {
+        player.setPlaylistIndex(diff > 0 ? player.getNextPlaylistItem()
+                                         : player.getPrevPlaylistItem());
       }
     }
     // Update last position
@@ -934,6 +1072,7 @@ void handleRotary() {
  * This function implements the same functionality as the rotary encoder
  */
 void handleTouch() {
+#ifndef DISABLE_TOUCH
   // Handle play/pause button
   if (touchPlay && touchPlay->wasPressed()) {
     display->setActivityTime(millis()); // Update activity time
@@ -980,17 +1119,80 @@ void handleTouch() {
     if (player.isPlaying()) {
       // If playing, decrease volume by 1 (capped at 0)
       player.setVolume(max(0, player.getVolume() - 1));
-      sendStatusToClients();  // Notify clients of status change
     } else {
       // If not playing, select previous item in playlist
       player.setPlaylistIndex(player.getPrevPlaylistItem());
     }
-    // Refresh display
-    updateDisplay();  
+    // Update display and notify clients of status change
+    updateDisplay();
+    sendStatusToClients();
   }
+#endif // DISABLE_TOUCH
 }
 
 
+
+/**
+ * @brief Buffered writer for chunked HTTP responses
+ * @details Collects small pieces into a fixed buffer and sends a chunk each
+ * time it fills up, so a response is never assembled in RAM. The response is
+ * terminated when the writer goes out of scope.
+ */
+class ChunkedResponse {
+public:
+  ChunkedResponse(int code, const char* contentType) {
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(code, contentType, "");
+  }
+  ~ChunkedResponse() {
+    flush();
+    // Terminating zero-length chunk
+    server.sendContent("");
+  }
+  void write(const char* data, size_t len) {
+    while (len > 0) {
+      if (used == sizeof(buf)) flush();
+      size_t n = min(len, sizeof(buf) - used);
+      memcpy(buf + used, data, n);
+      used += n;
+      data += n;
+      len -= n;
+    }
+  }
+  void print(const char* text) {
+    write(text, strlen(text));
+  }
+  void printf(const char* format, ...) {
+    char tmp[96];
+    va_list args;
+    va_start(args, format);
+    int len = vsnprintf(tmp, sizeof(tmp), format, args);
+    va_end(args);
+    if (len > 0) write(tmp, min((size_t)len, sizeof(tmp) - 1));
+  }
+  // Escape text (may come from untrusted stream metadata) for HTML content or attributes
+  void printEscaped(const char* text) {
+    for (const char* p = text; p && *p; p++) {
+      switch (*p) {
+        case '&':  print("&amp;");  break;
+        case '<':  print("&lt;");   break;
+        case '>':  print("&gt;");   break;
+        case '"':  print("&quot;"); break;
+        case '\'': print("&#39;");  break;
+        default:   write(p, 1);     break;
+      }
+    }
+  }
+private:
+  void flush() {
+    if (used > 0) {
+      server.sendContent(buf, used);
+      used = 0;
+    }
+  }
+  char buf[1024];
+  size_t used = 0;
+};
 
 /**
  * @brief Handle simple web page request
@@ -1028,9 +1230,15 @@ void handleSimpleWebPage() {
         }
         // Save player state when user requests to play
         player.savePlayerState();
+        // Update display and notify clients
+        updateDisplay();
+        sendStatusToClients();
       } else if (action == "stop") {
         // Stop playback
         player.stopStream();
+        // Update display and notify clients
+        updateDisplay();
+        sendStatusToClients();
       } else if (action == "volume") {
         // Set volume
         if (server.hasArg("volume")) {
@@ -1053,185 +1261,135 @@ void handleSimpleWebPage() {
             // Use a generic name for the stream
             String streamName = "Stream";
             player.startStream(customUrl.c_str(), streamName.c_str());
+            // Update display and notify clients
+            updateDisplay();
+            sendStatusToClients();
           }
         }
       }
     }
   }
   
-  // Precompute volume options to avoid string fragmentation
-  char volumeOptions[1024];  // Buffer for volume options (sufficient for 23 options)
-  volumeOptions[0] = '\0';   // Initialize empty string
-  for (int i = 0; i <= 22; i++) {
-    char option[40];  // Buffer for individual option
-    if (i == player.getVolume()) {
-      snprintf(option, sizeof(option), "<option value='%d' selected>%d</option>", i, i);
-    } else {
-      snprintf(option, sizeof(option), "<option value='%d'>%d</option>", i, i);
-    }
-    strncat(volumeOptions, option, sizeof(volumeOptions) - strlen(volumeOptions) - 1);
-  }
-  
-  // Precompute playlist options to avoid string fragmentation
-  char playlistOptions[2048];  // Buffer for playlist options (adjust size as needed)
-  playlistOptions[0] = '\0';   // Initialize empty string
-  if (player.getPlaylistCount() > 0) {
-    for (int i = 0; i < player.getPlaylistCount(); i++) {
-      char option[128];
-      if (i == player.getPlaylistIndex()) {
-        snprintf(option, sizeof(option), "<option value='%d' selected>%s</option>", i, player.getPlaylistItem(i).name);
-      } else {
-        snprintf(option, sizeof(option), "<option value='%d'>%s</option>", i, player.getPlaylistItem(i).name);
-      }
-      strncat(playlistOptions, option, sizeof(playlistOptions) - strlen(playlistOptions) - 1);
-    }
-  }
-  
-  // Create HTML response using precomputed strings to minimize fragmentation
-  String html = "<!DOCTYPE html><html><head><title>CubeRadio</title>";
-  html += "<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.classless.min.css\">";
-  html += "</head><body><header><h1>CubeRadio</h1></header><main>";
-  html += "<section><h2>Status: ";
-  html += player.isPlaying() ? "PLAY" : "STOP";
-  html += "</h2>";
-  
+  // Stream the page in chunks: RAM use no longer grows with the playlist
+  ChunkedResponse page(200, "text/html");
+  page.print("<!DOCTYPE html><html><head><title>CubeRadio</title>");
+  page.print("<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/@picocss/pico@2/css/pico.classless.min.css\">");
+  page.print("</head><body><header><h1>CubeRadio</h1></header><main>");
+  page.print("<section><h2>Status: ");
+  page.print(player.isPlaying() ? "PLAY" : "STOP");
+  page.print("</h2>");
   // Show current stream name
   if (player.isPlaying() && player.getStreamTitle()[0]) {
-    html += "<p><b>Now playing:</b> ";
-    html += player.getStreamTitle();
-    html += "</p>";
-  } else if (!player.isPlaying() && player.getPlaylistCount() > 0 && player.getPlaylistIndex() < player.getPlaylistCount()) {
-    html += "<p><b>Selected:</b> ";
-    html += player.getPlaylistItem(player.getPlaylistIndex()).name;
-    html += "</p>";
+    page.print("<p><b>Now playing:</b> ");
+    page.printEscaped(player.getStreamTitle());
+    page.print("</p>");
+  } else if (!player.isPlaying() && player.isPlaylistIndexValid()) {
+    page.print("<p><b>Selected:</b> ");
+    page.printEscaped(player.getPlaylistItem(player.getPlaylistIndex()).name);
+    page.print("</p>");
   }
-  html += "</section><section><h2>Controls</h2>";
-  html += "<form method='post'><fieldset role='group'>";
-  html += "<button name='action' value='play' type='submit'>Play</button> ";
-  html += "<button name='action' value='stop' type='submit'>Stop</button>";
-  html += "</fieldset></form>";
-  html += "<form method='post'><fieldset role='group'>";
-  html += "<select name='volume' id='volume'>";
-  html += volumeOptions;  // Use precomputed volume options
-  html += "</select>";
-  html += "<button name='action' value='volume' type='submit'>Set&nbsp;volume</button>";
-  html += "</fieldset></form></section><section><h2>Playlist</h2>";
-  
+  page.print("</section><section><h2>Controls</h2>");
+  page.print("<form method='post'><fieldset role='group'>");
+  page.print("<button name='action' value='play' type='submit'>Play</button> ");
+  page.print("<button name='action' value='stop' type='submit'>Stop</button>");
+  page.print("</fieldset></form>");
+  page.print("<form method='post'><fieldset role='group'>");
+  page.print("<select name='volume' id='volume'>");
+  for (int i = 0; i <= 22; i++) {
+    page.printf("<option value='%d'%s>%d</option>", i, (i == player.getVolume()) ? " selected" : "", i);
+  }
+  page.print("</select>");
+  page.print("<button name='action' value='volume' type='submit'>Set&nbsp;volume</button>");
+  page.print("</fieldset></form></section><section><h2>Playlist</h2>");
   // Show stream selection dropdown if we have a playlist
   if (player.getPlaylistCount() > 0) {
-    html += "<form method='post'><fieldset role='group'>";
-    html += "<select name='stream' id='stream'>";
-    html += playlistOptions;  // Use precomputed playlist options
-    html += "</select>";
-    html += "<button name='action' value='play' type='submit'>Play&nbsp;selected</button>";
-    html += "</fieldset></form>";
+    page.print("<form method='post'><fieldset role='group'>");
+    page.print("<select name='stream' id='stream'>");
+    int selected = player.getPlaylistIndex();
+    player.forEachPlaylistItem([&](int i, const StreamInfo& item) {
+      page.printf("<option value='%d'%s>", i, (i == selected) ? " selected" : "");
+      page.printEscaped(item.name);
+      page.print("</option>");
+      return true;
+    });
+    page.print("</select>");
+    page.print("<button name='action' value='play' type='submit'>Play&nbsp;selected</button>");
+    page.print("</fieldset></form>");
   } else {
-    html += "<p>No streams in playlist.</p>";
+    page.print("<p>No streams in playlist.</p>");
   }
-  
   // Add instant play input for custom stream URL even when no playlist
-  html += "<h2>Play instant stream</h2>";
-  html += "<form method='post'><fieldset role='group'>";
-  html += "<input type='url' name='url' id='url' placeholder='http://example.com/stream'>";
-  html += "<button name='action' value='instant' type='submit'>Play&nbsp;stream</button>";
-  html += "</fieldset></form></section></main>";
-  html += "<footer><p>CubeRadio Simple Interface</p></footer></body></html>";
-  
-  // Send the HTML response
-  server.send(200, "text/html", html);
+  page.print("<h2>Play instant stream</h2>");
+  page.print("<form method='post'><fieldset role='group'>");
+  page.print("<input type='url' name='url' id='url' placeholder='http://example.com/stream'>");
+  page.print("<button name='action' value='instant' type='submit'>Play&nbsp;stream</button>");
+  page.print("</fieldset></form></section></main>");
+  page.print("<footer><p>CubeRadio Simple Interface</p></footer></body></html>");
 }
 
 
 /**
  * @brief Handle GET request for streams
- * Returns the current playlist as JSON
- * This function serves the current playlist in JSON format. If the playlist file
- * doesn't exist, it creates a default empty one.
+ * Streams the playlist as JSON Lines (one {"name","url"} object per line)
+ * @details Only entries the device considers valid are sent, so line N of the
+ * response is playlist index N. The response is sent in chunks; RAM use does
+ * not grow with the playlist.
  */
 void handleGetStreams() {
-  // Yield to other tasks before processing
-  yield();
-  // If playlist file doesn't exist, return a default empty one
-  if (!SPIFFS.exists("/playlist.json")) {
-    server.send(200, "application/json", "[]");
-    return;
+  ChunkedResponse response(200, "application/x-ndjson");
+  char line[PLAYLIST_LINE_MAX];
+  player.forEachPlaylistItem([&](int, const StreamInfo& item) {
+    size_t len = Playlist::formatLine(item, line, sizeof(line) - 1);
+    if (len > 0) {
+      line[len++] = '\n';
+      response.write(line, len);
+    }
+    return true;
+  });
+}
+
+/**
+ * @brief Receive the body of POST /api/streams
+ * @details The JSONL body is streamed straight into a temporary SPIFFS file
+ * and validated line by line, so the request is never held in RAM.
+ */
+void handlePostStreamsUpload() {
+  // Multipart form uploads reach this callback too, but without a raw buffer
+  String contentType = server.header("Content-Type");
+  contentType.toLowerCase();
+  if (contentType.startsWith("multipart/")) return;
+  HTTPRaw& raw = server.raw();
+  switch (raw.status) {
+    case RAW_START:
+      player.beginPlaylistUpload();
+      break;
+    case RAW_WRITE:
+      player.writePlaylistUpload(raw.buf, raw.currentSize);
+      break;
+    case RAW_ABORTED:
+      player.abortPlaylistUpload();
+      break;
+    default:
+      break;
   }
-  File file = SPIFFS.open("/playlist.json", "r");
-  if (!file) {
-    server.send(200, "application/json", "[]");
-    return;
-  }
-  // Stream the file contents
-  server.streamFile(file, "application/json");
-  file.close();
-  // Yield to other tasks after processing
   yield();
 }
 
 /**
  * @brief Handle POST request for streams
- * Updates the playlist with new JSON data and saves to SPIFFS
- * This function receives a new playlist via HTTP POST, validates it, and saves it to SPIFFS.
- * It supports both JSON array format and validates each stream entry.
+ * Replaces the playlist with the uploaded JSON Lines body
+ * @details Every line must be a {"name","url"} object with an http(s) URL;
+ * blank lines are ignored. On any invalid line the old playlist is kept.
+ * An empty playlist is sent as a single blank line.
  */
 void handlePostStreams() {
-  // Get the JSON data from the request
-  String jsonData = server.arg("plain");
-  // Validate that we received data
-  if (jsonData.length() == 0) {
-    sendJsonResponse("error", "Missing JSON data");
+  if (!player.endPlaylistUpload()) {
+    sendJsonResponse("error", player.getPlaylistUploadError());
     return;
   }
-  // Parse the JSON data
-  DynamicJsonDocument doc(6144);
-  DeserializationError error = deserializeJson(doc, jsonData);
-  // Check for JSON parsing errors
-  if (error) {
-    Serial.print("JSON parsing error: ");
-    Serial.println(error.c_str());
-    sendJsonResponse("error", "Invalid JSON format");
-    return;
-  }
-  // Ensure it's an array
-  if (!doc.is<JsonArray>()) {
-    sendJsonResponse("error", "JSON root must be an array");
-    return;
-  }
-  // Get the array
-  JsonArray array = doc.as<JsonArray>();
-  // Validate array size
-  if (array.size() > MAX_PLAYLIST_SIZE) {
-    sendJsonResponse("error", "Playlist exceeds maximum size");
-    return;
-  }
-  // Clear existing playlist
-  player.clearPlaylist();
-  // Process each item in the array
-  for (JsonObject item : array) {
-    // Validate required fields
-    if (!item.containsKey("name") || !item.containsKey("url")) {
-      sendJsonResponse("error", "Each item must have 'name' and 'url' fields");
-      return;
-    }
-    // Extract name and url
-    const char* name = item["name"];
-    const char* url = item["url"];
-    // Validate data
-    if (!name || !url || strlen(name) == 0 || strlen(url) == 0) {
-      sendJsonResponse("error", "Name and URL cannot be empty");
-      return;
-    }
-    // Validate URL format
-    if (!VALIDATE_URL(url)) {
-      sendJsonResponse("error", "Invalid URL format");
-      return;
-    }
-    // Add to playlist
-    player.addPlaylistItem(name, url);
-  }
-  // Save to SPIFFS
-  player.savePlaylist();
-  // Send success response
+  // Refresh WebSocket clients and the OLED (it may show the selected name)
+  updateDisplay();
+  sendStatusToClients();
   sendJsonResponse("success", "Playlist updated successfully");
 }
 
@@ -1259,12 +1417,12 @@ void handlePlayer() {
   // Handle GET request - return player status
   if (server.method() == HTTP_GET) {
     // Create JSON document with appropriate size
-    DynamicJsonDocument doc(512);
+    JsonDocument doc;
     // Add player status
     doc["status"] = player.isPlaying() ? "play" : "stop";
     // If playing, add stream information
     if (player.isPlaying()) {
-      JsonObject streamObj = doc.createNestedObject("stream");
+      JsonObject streamObj = doc["stream"].to<JsonObject>();
       streamObj["name"] = player.getStreamName();
       streamObj["title"] = player.getStreamTitle();
       streamObj["url"] = player.getStreamUrl();
@@ -1272,8 +1430,8 @@ void handlePlayer() {
       streamObj["bitrate"] = player.getBitrate();
       // Calculate elapsed time
       if (player.getPlayStartTime() > 0) {
-        unsigned long currentTime = millis() / 1000;
-        unsigned long elapsedTime = currentTime - player.getPlayStartTime();
+        // playStartTime is in milliseconds; unsigned subtraction handles rollover
+        unsigned long elapsedTime = (millis() - player.getPlayStartTime()) / 1000;
         streamObj["elapsed"] = elapsedTime;
       } else {
         streamObj["elapsed"] = 0;
@@ -1293,7 +1451,12 @@ void handlePlayer() {
   if (server.hasArg("plain")) {
     // Handle JSON payload
     String json = server.arg("plain");
-    DynamicJsonDocument doc(512);
+    JsonDocument doc;
+    // Reject oversized bodies (JsonDocument grows unbounded)
+    if (json.length() > 512) {
+      sendJsonResponse("error", "Request body too large", 413);
+      return;
+    }
     DeserializationError error = deserializeJson(doc, json);
     // Check for JSON parsing errors
     if (error) {
@@ -1301,16 +1464,16 @@ void handlePlayer() {
       return;
     }
     // Extract parameters from JSON
-    if (doc.containsKey("action")) {
+    if (!doc["action"].isNull()) {
       action = doc["action"].as<String>();
     }
-    if (doc.containsKey("url")) {
+    if (!doc["url"].isNull()) {
       url = doc["url"].as<String>();
     }
-    if (doc.containsKey("name")) {
+    if (!doc["name"].isNull()) {
       name = doc["name"].as<String>();
     }
-    if (doc.containsKey("index")) {
+    if (!doc["index"].isNull()) {
       index = doc["index"].as<int>();
     }
   } 
@@ -1362,11 +1525,9 @@ void handlePlayer() {
         return;
       }
       // Update currentSelection based on URL
-      for (int i = 0; i < player.getPlaylistCount(); i++) {
-        if (strcmp(player.getPlaylistItem(i).url, url.c_str()) == 0) {
-          player.setPlaylistIndex(i);
-          break;
-        }
+      int urlIndex = player.findPlaylistUrl(url.c_str());
+      if (urlIndex >= 0) {
+        player.setPlaylistIndex(urlIndex);
       }
     }
     // Handle case where we're resuming playback
@@ -1426,7 +1587,7 @@ void handleMixer() {
   // Handle GET request - return current mixer status
   if (server.method() == HTTP_GET) {
     // Create JSON document with appropriate size
-    DynamicJsonDocument doc(256);
+    JsonDocument doc;
     // Add mixer status
     doc["volume"] = player.getVolume();
     doc["bass"] = player.getBass();
@@ -1440,11 +1601,16 @@ void handleMixer() {
     return;
   }
   // Handle POST request - update mixer settings
-  DynamicJsonDocument doc(256);
+  JsonDocument doc;
   bool hasData = false;
   // Handle JSON payload
   if (server.hasArg("plain")) {
     String json = server.arg("plain");
+    // Reject oversized bodies (JsonDocument grows unbounded)
+    if (json.length() > 256) {
+      sendJsonResponse("error", "Request body too large", 413);
+      return;
+    }
     DeserializationError error = deserializeJson(doc, json);
     // Check for JSON parsing errors
     if (error) {
@@ -1481,7 +1647,7 @@ void handleMixer() {
   }
   bool toneUpdated = false;
   // Handle volume setting
-  if (doc.containsKey("volume")) {
+  if (!doc["volume"].isNull()) {
     int newVolume;
     if (doc["volume"].is<const char*>()) {
       newVolume = atoi(doc["volume"].as<const char*>());
@@ -1496,7 +1662,7 @@ void handleMixer() {
     player.setVolume(newVolume);
   }
   // Handle bass setting
-  if (doc.containsKey("bass")) {
+  if (!doc["bass"].isNull()) {
     int newBass;
     if (doc["bass"].is<const char*>()) {
       newBass = atoi(doc["bass"].as<const char*>());
@@ -1511,7 +1677,7 @@ void handleMixer() {
     toneUpdated = true;
   }
   // Handle mid setting
-  if (doc.containsKey("mid")) {
+  if (!doc["mid"].isNull()) {
     int newMid;
     if (doc["mid"].is<const char*>()) {
       newMid = atoi(doc["mid"].as<const char*>());
@@ -1526,7 +1692,7 @@ void handleMixer() {
     toneUpdated = true;
   }
   // Handle treble setting
-  if (doc.containsKey("treble")) {
+  if (!doc["treble"].isNull()) {
     int newTreble;
     if (doc["treble"].is<const char*>()) {
       newTreble = atoi(doc["treble"].as<const char*>());
@@ -1553,107 +1719,33 @@ void handleMixer() {
 
 
 /**
- * @brief Handle export configuration request
- * Exports all JSON configuration files from SPIFFS as a single JSON object
- * This function reads all JSON files from SPIFFS and combines them into a single
- * JSON object where keys are filenames and values are file contents.
- */
-void handleExportConfig() {
-  // Yield to other tasks before processing
-  yield();
-  // List of configuration files to export
-  const char* configFiles[] = {"/config.json", "/wifi.json", "/playlist.json", "/player.json"};
-  // Initialize output string
-  String output = "{";
-  // Process each configuration file
-  for (int i = 0; i < 4; i++) {
-    const char* filename = configFiles[i];
-    // Check if file exists
-    if (SPIFFS.exists(filename)) {
-      // Open the file
-      File file = SPIFFS.open(filename, "r");
-      if (file) {
-        // Get file size
-        size_t size = file.size();
-        if (size > 0 && size < 4096) { // Reasonable size limit
-          // Allocate buffer for file content
-          std::unique_ptr<char[]> buf(new char[size + 1]);
-          if (buf) {
-            // Read file content
-            if (file.readBytes(buf.get(), size) == size) {
-              buf[size] = '\0';              
-              // Add to main document with filename as key (without leading slash)
-              output += "\n\"" + String(filename + 1) + "\":" + String(buf.get());
-              if (i < 3) output += ",";
-              // Yield to other tasks during long operations
-              yield(); 
-            }
-          }
-        }
-        file.close();
-      }
-    }
-  }
-  // Close the JSON object
-  output += "}";
-  // Send the combined JSON as response
-  server.send(200, "application/json", output);
-  // Yield to other tasks after processing
-  delay(1);
-}
-
-/**
  * @brief Handle import configuration request
  * Imports a combined JSON configuration file and saves individual files to SPIFFS
  * This function receives a JSON file containing all configurations and decomposes
- * it into individual config.json, wifi.json, playlist.json, and player.json files.
+ * it into individual config.json, wifi.json and player.json files. A
+ * "playlist.json" key is ignored; the web UI sends it to /api/streams.
  */
 void handleImportConfig() {
-  // Check if request method is POST
-  if (server.method() != HTTP_POST) {
-    sendJsonResponse("error", "Method not allowed", 405);
-    return;
-  }
-  // Check if we have data in the request body
-  if (!server.hasArg("plain")) {
-    sendJsonResponse("error", "No data received");
-    return;
-  }
-  // Get the JSON data from the request body
-  String jsonData = server.arg("plain");
-  // Check if data is empty
-  if (jsonData.length() == 0) {
-    sendJsonResponse("error", "No file uploaded");
-    return;
-  }
-  // Parse the JSON data
-  DynamicJsonDocument doc(8192);
-  DeserializationError error = deserializeJson(doc, jsonData);
-  if (error) {
-    Serial.printf("Failed to parse uploaded JSON: %s\n", error.c_str());
-    sendJsonResponse("error", "Invalid JSON format");
-    return;
-  }
-  // Process each configuration section
+  // Body was spooled to SPIFFS (max 4 KB) by spoolRequestBody(); config.json,
+  // wifi.json and player.json together stay well below that
+  JsonDocument doc;
+  if (!parseSpooledBody(doc)) return;
+  // The playlist is not part of the bundle: the web UI uploads it separately
+  // through POST /api/streams, which streams it to SPIFFS
+  const char* configFiles[] = {"config.json", "wifi.json", "player.json"};
   bool success = true;
-  const char* configFiles[] = {"config.json", "wifi.json", "playlist.json", "player.json"};
-  for (int i = 0; i < 4; i++) {
+  for (int i = 0; i < 3; i++) {
     const char* filename = configFiles[i];
-    // Check if this section exists in the uploaded data
-    if (doc.containsKey(filename)) {
-      String file = String("/") + String(filename);
-      // Create a temporary DynamicJsonDocument from the JsonVariant
-      // TODO: Optimize size based on actual content
-      // TODO: needs testing
-      DynamicJsonDocument tempDoc(1024);
+    if (!doc[filename].isNull()) {
+      String filePath = String("/") + filename;
+      JsonDocument tempDoc;
       tempDoc.set(doc[filename]);
-      // Save the JSON to SPIFFS using helper function
-      if (writeJsonFile(file.c_str(), tempDoc)) {
+      if (writeJsonFile(filePath.c_str(), tempDoc)) {
         Serial.println("Saved " + String(filename) + " to SPIFFS");
       } else {
         Serial.println("Failed to save " + String(filename) + " to SPIFFS");
+        success = false;
       }
-      // Yield to other tasks during long operations
       delay(1);
     }
   }
@@ -1666,35 +1758,121 @@ void handleImportConfig() {
 
 
 /**
- * @brief Generate JSON status string
- * Creates a JSON string with current player status information
- * @param fullStatus If true, generates full status; if false, generates partial status
- * @return JSON formatted status string
+ * @brief Minimal writer for a flat JSON object in a fixed buffer
+ * @details Builds the object without heap allocations. A field that does not
+ * fit is dropped as a whole, so the output is always valid JSON.
  */
-String generateStatusJSON(bool fullStatus) {
-  // Create JSON document with appropriate size
-  DynamicJsonDocument doc(512);
+class JsonObjectWriter {
+public:
+  JsonObjectWriter(char* buffer, size_t capacity) : buf(buffer), cap(capacity) {
+    buf[len++] = '{';
+  }
+  void add(const char* key, const char* value) {
+    size_t mark = begin(key);
+    put('"');
+    for (const char* p = value; p && *p; p++) {
+      uint8_t c = static_cast<uint8_t>(*p);
+      if (c == '"' || c == '\\') {
+        put('\\');
+        put(c);
+      } else if (c < 0x20) {
+        char esc[7];
+        snprintf(esc, sizeof(esc), "\\u%04x", c);
+        append(esc);
+      } else {
+        put(c);
+      }
+    }
+    put('"');
+    end(mark);
+  }
+  void add(const char* key, int value) {
+    size_t mark = begin(key);
+    char num[12];
+    snprintf(num, sizeof(num), "%d", value);
+    append(num);
+    end(mark);
+  }
+  void add(const char* key, bool value) {
+    size_t mark = begin(key);
+    append(value ? "true" : "false");
+    end(mark);
+  }
+  // Close the object; the buffer is NUL-terminated. Returns the length.
+  size_t finish() {
+    buf[len++] = '}';
+    buf[len] = '\0';
+    return len;
+  }
+private:
+  size_t begin(const char* key) {
+    size_t mark = len;
+    ok = true;
+    if (fields > 0) put(',');
+    put('"');
+    append(key);
+    put('"');
+    put(':');
+    return mark;
+  }
+  void end(size_t mark) {
+    if (ok) {
+      fields++;
+    } else {
+      len = mark;
+    }
+  }
+  // Always keep room for the closing brace and the terminator
+  void put(char c) {
+    if (len + 2 < cap) {
+      buf[len++] = c;
+    } else {
+      ok = false;
+    }
+  }
+  void append(const char* text) {
+    while (*text) put(*text++);
+  }
+  char* buf;
+  size_t cap;
+  size_t len = 0;
+  int fields = 0;
+  bool ok = true;
+};
+
+/**
+ * @brief Generate the JSON status message
+ * Writes the current player status into a caller-provided buffer, without
+ * building a JsonDocument or String on the heap
+ * @param buf Output buffer (STATUS_JSON_SIZE bytes; a field that does not fit is dropped)
+ * @param size Size of the output buffer
+ * @param fullStatus If true, generates full status; if false, only the bitrate
+ * @return Length of the JSON text
+ */
+size_t generateStatusJSON(char* buf, size_t size, bool fullStatus) {
+  JsonObjectWriter json(buf, size);
   if (fullStatus) {
-    // Populate JSON document with all status values
-    doc["playing"] = player.isPlaying();
-    doc["streamURL"] = player.getStreamUrl();
-    doc["streamName"] = player.getStreamName();
-    doc["streamTitle"] = player.getStreamTitle();
-    doc["streamIcyURL"] = player.getStreamIcyUrl();
-    doc["streamIconURL"] = player.getStreamIconUrl();
-    doc["bitrate"] = player.getBitrate();
-    doc["volume"] = player.getVolume();
-    doc["bass"] = player.getBass();
-    doc["mid"] = player.getMid();
-    doc["treble"] = player.getTreble();
+    // Snapshot stream info under the spinlock so core 0 callbacks can't
+    // modify the strings while they are being serialized
+    StreamInfoData info;
+    player.getStreamInfoSnapshot(info);
+    // Numbers first and long URLs last: if a field ever overflows the
+    // buffer it is dropped, and that should be a URL, not the state
+    json.add("playing", player.isPlaying());
+    json.add("bitrate", info.bitrate);
+    json.add("volume", player.getVolume());
+    json.add("bass", player.getBass());
+    json.add("mid", player.getMid());
+    json.add("treble", player.getTreble());
+    json.add("streamName", info.name);
+    json.add("streamTitle", info.title);
+    json.add("streamURL", info.url);
+    json.add("streamIconURL", info.iconUrl);
   } else {
     // Only include the bitrate in partial status
-    doc["bitrate"] = player.getBitrate();
+    json.add("bitrate", player.getBitrate());
   }
-  // Serialize JSON to string
-  String json;
-  serializeJson(doc, json);
-  return json;
+  return json.finish();
 }
 
 /**
@@ -1706,13 +1884,23 @@ String generateStatusJSON(bool fullStatus) {
 void sendStatusToClients(bool fullStatus) {
   // Only broadcast if WebSocket server has clients AND they are connected
   if (webSocket.connectedClients() > 0) {
-    String status = generateStatusJSON(fullStatus);
+    char status[STATUS_JSON_SIZE];
+    size_t len = generateStatusJSON(status, sizeof(status), fullStatus);
+    // Detect changes with a 32-bit FNV-1a hash instead of keeping the last
+    // message in RAM. Full and partial formats are tracked separately:
+    // comparing a partial {"bitrate":N} frame against the last full status
+    // (or vice versa) always looks "changed" and causes redundant broadcasts
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < len; i++) {
+      hash = (hash ^ static_cast<uint8_t>(status[i])) * 16777619u;
+    }
+    static uint32_t previousFullHash = 0;
+    static uint32_t previousPartialHash = 0;
+    uint32_t& previous = fullStatus ? previousFullHash : previousPartialHash;
     // Only send if status has changed
-    if (status != previousStatus) {
-      // Use broadcastTXT with error handling
-      webSocket.broadcastTXT(status);
-      // Update previous status
-      previousStatus = status;
+    if (hash != previous) {
+      webSocket.broadcastTXT(status, len);
+      previous = hash;
     }
   }
 }
@@ -1720,8 +1908,11 @@ void sendStatusToClients(bool fullStatus) {
 
 /**
  * @brief Handle HTTP proxy requests
- * Acts as a transparent proxy to circumvent CORS restrictions
- * Forwards requests to target URLs and returns responses
+ * Fetches a plain HTTP URL for the web UI (remote playlists, cover art the
+ * browser could not load directly) and streams the response back.
+ * @details GET only, and HTTPS is refused: a TLS session needs 30-40 KB of
+ * heap, which the radio cannot spare while streaming. The web UI downgrades
+ * https:// URLs before calling the proxy.
  */
 void handleProxyRequest() {
   // Check if we have a URL parameter
@@ -1732,136 +1923,72 @@ void handleProxyRequest() {
   // Get the target URL
   String targetUrl = server.arg("url");
   // Validate URL format
-  if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
-    sendJsonResponse("error", "Invalid URL format. Must start with http:// or https://", 400);
+  if (!targetUrl.startsWith("http://")) {
+    sendJsonResponse("error", "Invalid URL: only http:// is supported", 400);
     return;
   }
   // Create HTTP client
   HTTPClient http;
   // Set timeouts to prevent hanging
   http.setTimeout(5000);
-  // Configure the request based on the original method
   http.begin(targetUrl);
-  // Copy headers from the original request
-  int headerCount = server.headers();
-  for (int i = 0; i < headerCount; i++) {
-    String headerName = server.headerName(i);
-    String headerValue = server.header(i);
-    // Skip headers that shouldn't be forwarded
-    if (headerName.equalsIgnoreCase("Host") || 
-        headerName.equalsIgnoreCase("Connection") ||
-        headerName.equalsIgnoreCase("Content-Length")) {
-      continue;
-    }
-    // Forward all other headers
-    http.addHeader(headerName, headerValue);
-  }
-  // Variable to hold HTTP response code
-  int httpResponseCode;
-  // Handle different HTTP methods
-  if (server.method() == HTTP_GET) {
-    httpResponseCode = http.GET();
-  } else if (server.method() == HTTP_HEAD) {
-    httpResponseCode = http.GET(); // Use GET but we'll only send headers
-  } else if (server.method() == HTTP_POST) {
-    // Get request body if present
-    String requestBody = server.arg("plain");
-    httpResponseCode = http.POST(requestBody);
-  } else {
-    http.end();
-    sendJsonResponse("error", "Unsupported HTTP method", 405);
-    return;
-  }
-  // Check for HTTP errors
-  if (httpResponseCode > 0) {
-    // Get response headers and forward them
-    // Use public methods to iterate through headers
-    int headerCount = 0;
-    String headerName, headerValue;
-    // Get all headers one by one until we've processed them all
-    while (true) {
-      headerName = http.headerName(headerCount);
-      headerValue = http.header(headerCount);
-      // If we get empty strings, we've reached the end of headers
-      if (headerName.length() == 0 && headerValue.length() == 0) {
-        break;
-      }
-      // Skip headers that might cause issues
-      if (!headerName.equalsIgnoreCase("Connection") &&
-          !headerName.equalsIgnoreCase("Transfer-Encoding")) {
-        server.sendHeader(headerName, headerValue, false);
-      }
-      // Increment header count
-      headerCount++;
-      // Safety check to prevent infinite loop
-      if (headerCount > 100) {
-        break;
-      }
-    }
-    // For HEAD requests, only send headers without content
-    if (server.method() == HTTP_HEAD) {
-      // Get content type
-      String contentType = http.header("Content-Type");
-      if (contentType.isEmpty()) {
-        // Try to determine content type from URL
-        if (targetUrl.endsWith(".png") || targetUrl.endsWith(".PNG")) {
-          contentType = "image/png";
-        } else if (targetUrl.endsWith(".jpg") || targetUrl.endsWith(".jpeg") || 
-                   targetUrl.endsWith(".JPG") || targetUrl.endsWith(".JPEG")) {
-          contentType = "image/jpeg";
-        } else if (targetUrl.endsWith(".gif") || targetUrl.endsWith(".GIF")) {
-          contentType = "image/gif";
-        } else {
-          contentType = "application/octet-stream";
-        }
-      }
-      // Send response with proper content type and length (no content body for HEAD)
-      server.setContentLength(http.getSize());
-      server.send(httpResponseCode, contentType, "");
-    } else {
-      // For GET requests, stream the response directly to client
-      WiFiClient * stream = http.getStreamPtr();
-      // Get content type
-      String contentType = http.header("Content-Type");
-      if (contentType.isEmpty()) {
-        // Try to determine content type from URL
-        if (targetUrl.endsWith(".png") || targetUrl.endsWith(".PNG")) {
-          contentType = "image/png";
-        } else if (targetUrl.endsWith(".jpg") || targetUrl.endsWith(".jpeg") || 
-                   targetUrl.endsWith(".JPG") || targetUrl.endsWith(".JPEG")) {
-          contentType = "image/jpeg";
-        } else if (targetUrl.endsWith(".gif") || targetUrl.endsWith(".GIF")) {
-          contentType = "image/gif";
-        } else {
-          contentType = "application/octet-stream";
-        }
-      }
-      // Send response with proper content type and length
-      server.setContentLength(http.getSize());
-      server.send(httpResponseCode, contentType, "");
-      // Stream the content
-      const size_t bufferSize = 1024;
-      uint8_t buffer[bufferSize];
-      size_t totalBytesRead = 0;
-      size_t contentLength = http.getSize();
-      // Read and send data in chunks
-      while (http.connected() && (contentLength == 0 || totalBytesRead < contentLength)) {
-        size_t bytesAvailable = stream->available();
-        if (bytesAvailable) {
-          size_t bytesRead = stream->readBytes(buffer, min(bytesAvailable, bufferSize));
-          server.client().write(buffer, bytesRead);
-          totalBytesRead += bytesRead;
-        }
-        // Yield to other tasks
-        yield();
-      }
-    }
-  } else {
-    // HTTP error occurred
+  // HTTPClient only stores response headers explicitly requested via
+  // collectHeaders(); register Content-Type so it can be forwarded
+  const char* collectedHeaders[] = {"Content-Type"};
+  http.collectHeaders(collectedHeaders, 1);
+  int httpResponseCode = http.GET();
+  if (httpResponseCode <= 0) {
     http.end();
     Serial.printf("HTTP request failed: %s\n", http.errorToString(httpResponseCode).c_str());
     sendJsonResponse("error", "Proxy request failed: " + String(http.errorToString(httpResponseCode)), 500);
     return;
+  }
+  // Stream the response directly to the client
+  WiFiClient * stream = http.getStreamPtr();
+  String contentType = http.header("Content-Type");
+  if (contentType.isEmpty()) {
+    // Try to determine content type from URL
+    String lowerUrl = targetUrl;
+    lowerUrl.toLowerCase();
+    if (lowerUrl.endsWith(".png")) {
+      contentType = "image/png";
+    } else if (lowerUrl.endsWith(".jpg") || lowerUrl.endsWith(".jpeg")) {
+      contentType = "image/jpeg";
+    } else if (lowerUrl.endsWith(".gif")) {
+      contentType = "image/gif";
+    } else {
+      contentType = "application/octet-stream";
+    }
+  }
+  // getSize() returns -1 for chunked/unknown length; cap such responses so an
+  // endless stream (e.g. a radio URL) can never block the main loop forever
+  const size_t maxProxyBytes = 256 * 1024;
+  const unsigned long maxProxyMillis = 10000;
+  int sizeHint = http.getSize();
+  size_t contentLength = (sizeHint > 0) ? (size_t)sizeHint : 0;
+  // Send response with proper content type and length
+  server.setContentLength((sizeHint > 0) ? (size_t)sizeHint : CONTENT_LENGTH_UNKNOWN);
+  server.send(httpResponseCode, contentType, "");
+  // Stream the content
+  const size_t bufferSize = 1024;
+  uint8_t buffer[bufferSize];
+  size_t totalBytesRead = 0;
+  unsigned long proxyStart = millis();
+  // Read and send data in chunks
+  while (http.connected() && server.client().connected() &&
+         (contentLength == 0 || totalBytesRead < contentLength)) {
+    // Enforce byte and time caps for unknown-length responses
+    if (totalBytesRead >= maxProxyBytes || millis() - proxyStart > maxProxyMillis) {
+      break;
+    }
+    size_t bytesAvailable = stream->available();
+    if (bytesAvailable) {
+      size_t bytesRead = stream->readBytes(buffer, min(bytesAvailable, bufferSize));
+      server.client().write(buffer, bytesRead);
+      totalBytesRead += bytesRead;
+    }
+    // Yield to other tasks
+    yield();
   }
   // End the HTTP connection
   http.end();
@@ -1882,19 +2009,18 @@ void webSocketEvent(uint8_t num, WStype_t type, uint8_t * payload, size_t length
                     webSocket.remoteIP(num)[0], webSocket.remoteIP(num)[1],
                     webSocket.remoteIP(num)[2], webSocket.remoteIP(num)[3]);
       {
-        // Add a small delay before sending to ensure connection is established
-        delay(10);
-        String status = generateStatusJSON(true);
+        // The handshake is complete when this event fires; send the full
+        // status immediately so the new client has the current state
+        char status[STATUS_JSON_SIZE];
+        size_t len = generateStatusJSON(status, sizeof(status), true);
         // Send status to newly connected client with error checking
         if (webSocket.clientIsConnected(num)) {
-            webSocket.sendTXT(num, status);
+            webSocket.sendTXT(num, status, len);
         }
       }
       break;
     case WStype_DISCONNECTED:
       Serial.printf("WebSocket client #%u disconnected\n", num);
-      // Add a small delay to ensure proper cleanup
-      delay(10);
       break;
     case WStype_TEXT:
       Serial.printf("WebSocket client #%u text: %s\n", num, payload);
@@ -1922,16 +2048,20 @@ void updateDisplay() {
   } else {
     ipString = "No IP";
   }
+  // Snapshot stream info under the spinlock so core 0 callbacks can't
+  // modify the strings while the display renders them
+  StreamInfoData info;
+  player.getStreamInfoSnapshot(info);
   // When not playing, show the selected playlist item name instead of empty stream name
-  const char* displayStreamName = player.getStreamName();
+  const char* displayStreamName = info.name;
   if (!player.isPlaying() && strlen(displayStreamName) == 0) {
     // If we have a playlist and a valid index, show the selected item name
-    if (player.getPlaylistCount() > 0 && player.getPlaylistIndex() < player.getPlaylistCount()) {
+    if (player.isPlaylistIndexValid()) {
       displayStreamName = player.getPlaylistItem(player.getPlaylistIndex()).name;
     }
   }
   // Update the display with current status
-  display->update(player.isPlaying(), player.getStreamTitle(), displayStreamName, player.getVolume(), player.getBitrate(), ipString);
+  display->update(player.isPlaying(), info.title, displayStreamName, player.getVolume(), info.bitrate, ipString);
 }
 
 
@@ -1958,74 +2088,142 @@ bool initSPIFFS() {
   } else {
     Serial.println("SPIFFS mounted successfully");
   }
-  // Test SPIFFS write capability
-  if (!SPIFFS.exists("/spiffs_test")) {
-    // File does not exist, create it
-    Serial.println("Testing SPIFFS write capability...");
-    File testFile = SPIFFS.open("/spiffs_test", "w");
-    if (!testFile) {
-      Serial.println("ERROR: Failed to create SPIFFS test file!");
-    } else {
-      if (testFile.println("SPIFFS write test - OK")) {
-        Serial.println("SPIFFS write test successful");
-      } else {
-        Serial.println("ERROR: Failed to write to SPIFFS test file!");
-      }
-      testFile.close();
-    }
+  // Test SPIFFS write capability on every boot so a corrupted FS is caught early
+  Serial.println("Testing SPIFFS write capability...");
+  File testFile = SPIFFS.open("/spiffs_test", "w");
+  if (!testFile) {
+    Serial.println("ERROR: Failed to create SPIFFS test file!");
   } else {
-    // File exists, SPIFFS is working
-    Serial.println("SPIFFS write test file already exists - SPIFFS is working");
+    bool writeOk = testFile.println("SPIFFS write test - OK");
+    testFile.close();
+    if (writeOk) {
+      Serial.println("SPIFFS write test successful");
+      SPIFFS.remove("/spiffs_test");
+    } else {
+      Serial.println("ERROR: Failed to write to SPIFFS test file!");
+      SPIFFS.remove("/spiffs_test");
+    }
   }
-  // End the SPIFFS test
   return true;
 }
 
+
+/**
+ * @brief Serve a SPIFFS asset, preferring its gzipped copy
+ * @details The WebServer::serveStatic() of Arduino core 2.x only serves a file
+ * that exists under its exact name, so assets stored as "<file>.gz" by
+ * tools/gzip_data.py would 404. This serves "<path>.gz" with
+ * "Content-Encoding: gzip" when present, else "<path>" itself.
+ * @param uri URL to serve
+ * @param fs Filesystem holding the asset
+ * @param path File path without the ".gz" suffix
+ * @param cache Cache-Control value, or nullptr for none
+ */
+static void serveAsset(const char* uri, fs::FS& fs, const char* path, const char* cache = nullptr) {
+  server.on(uri, HTTP_GET, [&fs, path, cache]() {
+    String filePath = path;
+    bool gz = fs.exists(filePath + ".gz");
+    File file = fs.open(gz ? filePath + ".gz" : filePath, "r");
+    if (!file) {
+      server.send(404, "text/plain", "Not found");
+      return;
+    }
+    String lower = filePath;
+    lower.toLowerCase();
+    const char* type = "application/octet-stream";
+    if (lower.endsWith(".html")) type = "text/html";
+    else if (lower.endsWith(".css")) type = "text/css";
+    else if (lower.endsWith(".js")) type = "application/javascript";
+    else if (lower.endsWith(".svg")) type = "image/svg+xml";
+    else if (lower.endsWith(".png")) type = "image/png";
+    else if (lower.endsWith(".ico")) type = "image/x-icon";
+    else if (lower.endsWith(".woff2")) type = "font/woff2";
+    if (gz) server.sendHeader("Content-Encoding", "gzip");
+    if (cache) server.sendHeader("Cache-Control", cache);
+    server.streamFile(file, type);
+    file.close();
+  });
+}
 
 /**
  * @brief Setup web server routes and static file serving
  * Configures all HTTP routes and static file mappings for the web server
  */
 void setupWebServer() {
+  // The raw upload callbacks need the request Content-Type
+  const char* requestHeaders[] = {"Content-Type"};
+  server.collectHeaders(requestHeaders, 1);
   server.on("/api/streams", HTTP_GET, handleGetStreams);
-  server.on("/api/streams", HTTP_POST, handlePostStreams);
+  server.on("/api/streams", HTTP_POST, handlePostStreams, handlePostStreamsUpload);
   server.on("/api/player", HTTP_GET, handlePlayer);
   server.on("/api/player", HTTP_POST, handlePlayer);
   server.on("/api/mixer", HTTP_GET, handleMixer);
   server.on("/api/mixer", HTTP_POST, handleMixer);
   server.on("/api/config", HTTP_GET, handleGetConfig);
   server.on("/api/config", HTTP_POST, handlePostConfig);
-  server.on("/api/config/export", HTTP_GET, handleExportConfig);
-  server.on("/api/config/import", HTTP_POST, handleImportConfig);
+  // /api/config/export deliberately removed: it returned wifi.json with
+  // cleartext passwords to any unauthenticated caller
+  server.on("/api/config/import", HTTP_POST, handleImportConfig, []() { spoolRequestBody(4096); });
   server.on("/api/wifi/scan", HTTP_GET, handleWiFiScan);
-  server.on("/api/wifi/save", HTTP_POST, handleWiFiSave);
+  server.on("/api/wifi/save", HTTP_POST, handleWiFiSave, []() { spoolRequestBody(2048); });
   server.on("/api/wifi/status", HTTP_GET, handleWiFiStatus);
   server.on("/api/wifi/config", HTTP_GET, handleWiFiConfig);
   server.on("/api/proxy", HTTP_GET, handleProxyRequest);
-  server.on("/api/proxy", HTTP_POST, handleProxyRequest);
-  server.on("/api/proxy", HTTP_HEAD, handleProxyRequest);
   server.on("/w", HTTP_GET, handleSimpleWebPage);
   server.on("/w", HTTP_POST, handleSimpleWebPage);
-  server.serveStatic("/", SPIFFS, "/player.html");
-  server.serveStatic("/playlist", SPIFFS, "/playlist.html");
-  server.serveStatic("/settings", SPIFFS, "/settings.html");
-  server.serveStatic("/wifi", SPIFFS, "/settings.html");   // legacy URLs
-  server.serveStatic("/config", SPIFFS, "/settings.html");
-  server.serveStatic("/about", SPIFFS, "/about.html");
-  server.serveStatic("/integrations", SPIFFS, "/integrations.html");
-  server.serveStatic("/integrations.js", SPIFFS, "/integrations.js");
-  server.serveStatic("/player.js", SPIFFS, "/player.js");
-  server.serveStatic("/playlist.js", SPIFFS, "/playlist.js");
-  server.serveStatic("/wifi.js", SPIFFS, "/wifi.js");
-  server.serveStatic("/config.js", SPIFFS, "/config.js");
-  server.serveStatic("/oxanium.woff2", SPIFFS, "/oxanium.woff2");
-  server.serveStatic("/styles.css", SPIFFS, "/styles.css");
-  server.serveStatic("/scripts.js", SPIFFS, "/scripts.js");
-  server.serveStatic("/pico.min.css", SPIFFS, "/pico.min.css");
-  server.serveStatic("/favicon.ico", SPIFFS, "/favicon.ico");
-  server.serveStatic("/logo.png", SPIFFS, "/logo.png");
+  serveAsset("/", SPIFFS, "/player.html");
+  serveAsset("/playlist", SPIFFS, "/playlist.html");
+  serveAsset("/settings", SPIFFS, "/settings.html");
+  serveAsset("/wifi", SPIFFS, "/settings.html");   // legacy URLs
+  serveAsset("/config", SPIFFS, "/settings.html");
+  serveAsset("/about", SPIFFS, "/about.html");
+  // Assets are stored gzipped (tools/gzip_data.py) and cached by the browser:
+  // our own files for an hour (so a new uploadfs shows up soon), the
+  // vendored PicoCSS and the font for 30 days
+  serveAsset("/integrations", SPIFFS, "/integrations.html");
+  serveAsset("/integrations.js", SPIFFS, "/integrations.js", "max-age=3600");
+  serveAsset("/player.js", SPIFFS, "/player.js", "max-age=3600");
+  serveAsset("/playlist.js", SPIFFS, "/playlist.js", "max-age=3600");
+  serveAsset("/wifi.js", SPIFFS, "/wifi.js", "max-age=3600");
+  serveAsset("/config.js", SPIFFS, "/config.js", "max-age=3600");
+  serveAsset("/styles.css", SPIFFS, "/styles.css", "max-age=3600");
+  serveAsset("/scripts.js", SPIFFS, "/scripts.js", "max-age=3600");
+  serveAsset("/pico.min.css", SPIFFS, "/pico.min.css", "max-age=2592000");
+  serveAsset("/oxanium.woff2", SPIFFS, "/oxanium.woff2", "max-age=2592000");
+  serveAsset("/logo.png", SPIFFS, "/logo.png", "max-age=2592000");
+  // cd.svg is the logo and favicon; /favicon.ico is what browsers request
+  // when a page does not declare an icon
+  serveAsset("/cd.svg", SPIFFS, "/cd.svg", "max-age=2592000");
+  serveAsset("/favicon.ico", SPIFFS, "/cd.svg", "max-age=2592000");
 }
 
+
+// Tracks whether the soft-AP is currently running. The AP is an open
+// (passwordless) network, so it exposes the whole control surface to anyone
+// in range; keep it up only as a fallback when STA is not connected.
+static bool apActive = false;
+
+/**
+ * @brief Bring the soft-AP up or down to match STA connection state
+ * @param wantAP true to ensure the AP is running, false to shut it down
+ */
+void manageAccessPoint(bool wantAP) {
+  if (wantAP && !apActive) {
+    Serial.println("Starting Access Point mode...");
+    if (WiFi.softAP("CubeRadio")) {
+      apActive = true;
+      Serial.print("AP IP Address: ");
+      Serial.println(WiFi.softAPIP().toString());
+      display->showStatus("AP Mode Active", "CubeRadio", WiFi.softAPIP().toString());
+    } else {
+      Serial.println("Failed to start Access Point");
+    }
+  } else if (!wantAP && apActive) {
+    Serial.println("STA connected, shutting down Access Point");
+    WiFi.softAPdisconnect(true);
+    apActive = false;
+  }
+}
 
 /**
  * @brief Connect to WiFi networks
@@ -2119,7 +2317,15 @@ bool connectToWiFi() {
  * This is the main application loop that runs continuously after setup()
  */
 void loop() {
-  ArduinoOTA.handle();           // Handle OTA updates
+  // Drain updates requested by audio callbacks running on core 0.
+  // updateDisplay() and sendStatusToClients() are not multicore-safe, so
+  // callbacks only set this flag and the main loop does the actual work.
+  if (pendingCallbackUpdate) {
+    pendingCallbackUpdate = false;
+    updateDisplay();
+    sendStatusToClients();
+  }
+
   server.handleClient();         // Process incoming web requests
   webSocket.loop();              // Process WebSocket events
   mpdInterface.handleClient();   // Process MPD commands
@@ -2139,7 +2345,11 @@ void loop() {
   if (player.getAudioObject()) {
     // Check if audio is still connected
     if (player.isPlaying()) {
-      if (!player.isRunning()) {
+      // Give a freshly started stream 5 s of grace: isRunning() is false while
+      // the library follows HTTP redirects, and restarting then caused
+      // duplicate connects on every station start.
+      bool inStartupGrace = millis() - player.getPlayStartTime() < 5000;
+      if (!player.isRunning() && !inStartupGrace) {
         Serial.println("Audio stream stopped unexpectedly");
         // Attempt to restart the stream if it was playing
         if (strlen(player.getStreamUrl()) > 0) {
@@ -2186,6 +2396,17 @@ void loop() {
     if (wifiNetworkCount > 0 && WiFi.status() != WL_CONNECTED) {
       connectToWiFi();
     }
+    // Keep the fallback AP up only while STA is down
+    manageAccessPoint(WiFi.status() != WL_CONNECTED);
+  }
+
+  // Hourly heap telemetry: makes slow fragmentation/leaks visible in the
+  // serial log over long uptimes (largest block tracks fragmentation)
+  static unsigned long lastHeapLog = 0;
+  if (millis() - lastHeapLog > 3600000UL) {
+    lastHeapLog = millis();
+    Serial.printf("Heap: free %u, min free %u, largest block %u\n",
+                  ESP.getFreeHeap(), ESP.getMinFreeHeap(), ESP.getMaxAllocHeap());
   }
   
   // Handle display timeout with configurable timeout value
@@ -2226,9 +2447,14 @@ void setup() {
   // Load configuration
   loadConfig();
   
-  // Validate display type
+  // Validate display type; if config was just created from defaults, save it now
+  // so the file reflects the validated state.
+  bool configWasDefault = !SPIFFS.exists("/config.json");
   if (config.display_type < 0 || config.display_type >= getDisplayTypeCount()) {
-    config.display_type = 0; // Default to first display type
+    config.display_type = 0;
+  }
+  if (configWasDefault) {
+    saveConfig();
   }
   // Initialize LED pin if configured
   if (config.led_pin >= 0) {
@@ -2256,6 +2482,7 @@ void setup() {
   display = new Display(*displayOLED, (enum display_t)config.display_type);
   display->begin();
   
+#ifndef DISABLE_TOUCH
   // Initialize touch buttons
   if (config.touch_play >= 0) {
     touchPlay = new TouchButton(config.touch_play, config.touch_threshold, config.touch_debounce, true);
@@ -2266,28 +2493,27 @@ void setup() {
   if (config.touch_prev >= 0) {
     touchPrev = new TouchButton(config.touch_prev, config.touch_threshold, config.touch_debounce, true);
   }
+  // Log baseline (untouched) readings to help calibrate touch_threshold:
+  // arduino-esp32 3.x touch values RISE on touch, unlike 2.x where they fell
+  if (touchPlay) Serial.printf("Touch play (GPIO %d) baseline: %u, threshold: %d\n",
+                               config.touch_play, touchPlay->getTouchValue(), config.touch_threshold);
+  if (touchNext) Serial.printf("Touch next (GPIO %d) baseline: %u, threshold: %d\n",
+                               config.touch_next, touchNext->getTouchValue(), config.touch_threshold);
+  if (touchPrev) Serial.printf("Touch prev (GPIO %d) baseline: %u, threshold: %d\n",
+                               config.touch_prev, touchPrev->getTouchValue(), config.touch_threshold);
+#else
+  Serial.println("Touch interface disabled at compile time (DISABLE_TOUCH)");
+#endif
 
   // Load WiFi credentials with error recovery
   loadWiFiCredentials();
   // Connect to WiFi with error handling
-  connectToWiFi();
-  // Always start AP mode as a control mechanism
-  Serial.println("Starting Access Point mode...");
-  display->showStatus("Starting AP Mode", "", "");
-  
-  // Start WiFi access point mode with error handling
-  if (WiFi.softAP("CubeRadio")) {
-    Serial.println("Access Point Started");
-    Serial.print("AP IP Address: ");
-    Serial.println(WiFi.softAPIP().toString());
-    display->showStatus("AP Mode Active", "CubeRadio", WiFi.softAPIP().toString());
-  } else {
-    Serial.println("Failed to start Access Point");
-    display->showStatus("AP Start Failed", "", "");
-  }
+  bool staConnected = connectToWiFi();
+  // Start the open AP only as a fallback when not connected to home WiFi;
+  // it is brought up/down dynamically as STA state changes (see loop())
+  manageAccessPoint(!staConnected);
 
-  // Start mDNS responder
-  #if defined(BOARD_HAS_PSRAM)
+  // Start mDNS responder (CubeRadio.local)
   if (MDNS.begin("CubeRadio")) {
     Serial.println("MDNS responder started");
     MDNS.addService("http", "tcp", 80);
@@ -2295,17 +2521,22 @@ void setup() {
   } else {
     Serial.println("Error setting up MDNS responder!");
   }
-  #endif
   
   // Setup audio output with error handling
-  Audio* audio = player.setupAudioOutput();
+  player.setupAudioOutput();
   // Setup rotary encoder with error handling
   setupRotaryEncoder();
   // Load playlist with error recovery
   player.loadPlaylist();
-  // Validate loaded playlist
-  player.getPlaylist()->validate();
-  // Load player state
+  // Start audio task before loadPlayerState() so that connecttohost() called
+  // during stream resume has audio->loop() running to drain the socket.
+  BaseType_t result = xTaskCreatePinnedToCore(audioTask, "AudioTask", 8192, NULL, 5, &audioTaskHandle, 0);
+  if (result != pdPASS) {
+    Serial.println("ERROR: Failed to create AudioTask");
+  } else {
+    Serial.println("AudioTask created successfully");
+  }
+  // Load player state (may call startStream if previously playing)
   player.loadPlayerState();
   if (player.isPlaying()) {
     // Update activity time to prevent display from timing out immediately
@@ -2323,50 +2554,6 @@ void setup() {
   mpdServer.begin();
   Serial.println("MPD server started");
   
-  // Setup ArduinoOTA
-  ArduinoOTA
-    .onStart([]() {
-      String type;
-      if (ArduinoOTA.getCommand() == U_FLASH)
-        type = "sketch";
-      else // U_SPIFFS
-        type = "filesystem";
-      // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
-      Serial.println("Start updating " + type);
-      display->showStatus("OTA Update", "Starting...", type.c_str());
-      // Unmount SPIFFS during OTA
-      SPIFFS.end();
-    })
-    .onEnd([]() {
-      Serial.println("\nEnd");
-      display->showStatus("OTA Update", "Complete!", "Rebooting...");
-    })
-    .onProgress([](unsigned int progress, unsigned int total) {
-      int percentage = (progress / (total / 100));
-      Serial.printf("Progress: %u%%\r", percentage);
-      if (percentage % 10 == 0) { // Update display every 10%
-        display->showStatus("OTA Update", (String(percentage) + "%").c_str(), "");
-      }
-    })
-    .onError([](ota_error_t error) {
-      Serial.printf("Error[%u]: ", error);
-      if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-      else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-      else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-      else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-      else if (error == OTA_END_ERROR) Serial.println("End Failed");
-      display->showStatus("OTA Update", "Failed", "Error");
-    });
-  // Start ArduinoOTA
-  ArduinoOTA.begin();
-  Serial.println("ArduinoOTA ready");
-  // Create audio task on core 0 with error checking
-  BaseType_t result = xTaskCreatePinnedToCore(audioTask, "AudioTask", 4096, NULL, 5, &audioTaskHandle, 0);
-  if (result != pdPASS) {
-    Serial.println("ERROR: Failed to create AudioTask");
-  } else {
-    Serial.println("AudioTask created successfully");
-  }
-    // Update display
+  // Update display
   updateDisplay();
 }

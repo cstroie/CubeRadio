@@ -31,7 +31,6 @@
 #include <Adafruit_GFX.h>
 #include <WebSocketsServer.h>
 #include <ESPmDNS.h>
-#include <ArduinoOTA.h>
 #include "rotary.h"
 
 
@@ -69,8 +68,7 @@ extern Config config;
 
 // Constants
 #define MAX_WIFI_NETWORKS 5
-#define MAX_PLAYLIST_SIZE 20
-#define PLAYLIST_BUFFER_SIZE 4096
+#define MAX_PLAYLIST_SIZE 100   // Bounded by SPIFFS space; RAM cost is 4 bytes per entry
 #define VALIDATE_URL(url) (url && (strncmp(url, "http://", 7) == 0 || strncmp(url, "https://", 8) == 0))
 
 // Global variables
@@ -90,6 +88,8 @@ void sendStatusToClients(bool fullStatus = true);
 void handleRotary();
 void handleTouch();
 void audioTask(void *pvParameters);
+void pauseAudioTask();
+void resumeAudioTask();
 void loadConfig();
 void saveConfig();
 void loadWiFiCredentials();
@@ -101,7 +101,6 @@ void handleGetStreams();
 void handlePostStreams();
 void handleGetConfig();
 void handlePostConfig();
-void handleExportConfig();
 void handleImportConfig();
 void handleWiFiScan();
 void handleWiFiSave();
@@ -122,10 +121,12 @@ void audio_icydescription(const char *info);
 void audio_id3data(const char *info);
 
 // Utility functions
-String generateStatusJSON(bool fullStatus = true);
+// Fits a full status with typical escaping; an oversized field is dropped
+#define STATUS_JSON_SIZE 1536
+size_t generateStatusJSON(char* buf, size_t size, bool fullStatus = true);
 
 // JSON file helper functions
-bool readJsonFile(const char* filename, size_t maxFileSize, DynamicJsonDocument& doc);
-bool writeJsonFile(const char* filename, DynamicJsonDocument& doc);
+bool readJsonFile(const char* filename, size_t maxFileSize, JsonDocument& doc);
+bool writeJsonFile(const char* filename, JsonDocument& doc);
 
 #endif // MAIN_H

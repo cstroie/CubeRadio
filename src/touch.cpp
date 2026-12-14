@@ -17,6 +17,7 @@
  */
 
 #include "touch.h"
+#ifndef DISABLE_TOUCH
 #include "main.h"
 
 // File-scope static variable to track number of instances
@@ -63,9 +64,28 @@ static void (*interruptHandlers[TOUCH_PIN_COUNT])() = {
  * @param debounceMs The debounce time in milliseconds (default 100)
  * @param useInterrupt Whether to use interrupt mode (default false)
  */
-TouchButton::TouchButton(uint8_t touchPin, uint16_t touchThreshold, unsigned long debounceMs, bool useInterrupt)
+TouchButton::TouchButton(uint8_t touchPin, uint32_t touchThreshold, unsigned long debounceMs, bool useInterrupt)
   : pin(touchPin), threshold(touchThreshold), lastState(false),
     lastPressTime(0), pressedFlag(false), debounceTime(debounceMs), useInterrupt(useInterrupt) {
+  // Reject GPIOs that have no touch channel: touchRead()/touchAttachInterrupt()
+  // on such a pin fails silently (or reads 0 = "always touched")
+  if (digitalPinToTouchChannel(pin) < 0) {
+    Serial.printf("Warning: GPIO %d is not touch-capable, touch button disabled\n", pin);
+    valid = false;
+    return;
+  }
+  // Auto-calibrate against the untouched baseline. On the classic ESP32 a
+  // touch LOWERS the reading and the interrupt fires when the value drops
+  // below the threshold — so the threshold must sit below idle but above a
+  // touched reading. Core 3.x raw values (~1400 idle here) dwarf the 2.x-era
+  // default of 40, which left the button dead. If the configured threshold
+  // is clearly not calibrated for this scale, use 80% of the idle baseline.
+  uint32_t baseline = touchRead(pin);
+  if (threshold < baseline / 2) {
+    threshold = baseline - baseline / 5; // 20% below idle
+    Serial.printf("Touch GPIO %d: threshold auto-calibrated to %u (baseline %u)\n",
+                  pin, threshold, baseline);
+  }
   if (useInterrupt) {
     // Ensure we don't exceed the maximum number of touch pins
     // This prevents array overflow in touchButtonInstances
@@ -105,12 +125,12 @@ TouchButton::TouchButton(uint8_t touchPin, uint16_t touchThreshold, unsigned lon
  */
 void TouchButton::handle() {
   // Only process in polling mode, not interrupt mode
-  if (!useInterrupt) {
-    // Read current touch value
-    uint16_t touchValue = touchRead(pin);
+  if (valid && !useInterrupt) {
+    // Read current touch value (touch_value_t is 32-bit in core 3.x)
+    uint32_t touchValue = touchRead(pin);
     // Get current time
     unsigned long currentTime = millis();
-    // Check if touch value is below threshold (touched)
+    // Touched when the value drops below the threshold (classic ESP32)
     bool currentState = (touchValue < threshold);
     // Reset debounce timer when state changes
     if (currentState != lastState) {
@@ -151,11 +171,10 @@ void TouchButton::handle() {
  * @return true if button was pressed, false otherwise
  */
 bool TouchButton::wasPressed() {
-  // Store current flag state
-  bool result = pressedFlag;
-  // Clear flag to prevent reprocessing (one-shot detection)
-  // Disable interrupts during this operation to prevent race condition
+  // Read and clear the flag atomically: reading it before the critical
+  // section would lose a press if the ISR fired between read and clear
   noInterrupts();
+  bool result = pressedFlag;
   pressedFlag = false;
   interrupts();
   // Return previous flag state
@@ -170,8 +189,8 @@ bool TouchButton::wasPressed() {
  * 
  * @return Current touch value
  */
-uint16_t TouchButton::getTouchValue() {
-  return touchRead(pin);
+uint32_t TouchButton::getTouchValue() {
+  return valid ? touchRead(pin) : 0;
 }
 
 /**
@@ -199,3 +218,5 @@ void IRAM_ATTR TouchButton::handleInterrupt() {
   // Update last press time to current time for debouncing
   lastPressTime = currentTime;
 }
+
+#endif // DISABLE_TOUCH

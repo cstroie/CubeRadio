@@ -108,7 +108,11 @@ Display::Display(Adafruit_SSD1306& display, enum display_t displayTypeEnum) :
  * This method must be called before any other display operations.
  */
 void Display::begin() {
-  displayRef.begin(SSD1306_SWITCHCAPVCC, config.display_address);
+  if (!displayRef.begin(SSD1306_SWITCHCAPVCC, config.display_address)) {
+    Serial.printf("Warning: SSD1306 init failed (address 0x%02X) — display disabled\n",
+                  config.display_address);
+    return;
+  }
   showLogo();
 }
 
@@ -259,13 +263,11 @@ void Display::update(bool isPlaying, const char* streamTitle, const char* stream
                 titleScrollText = title;
                 titleScrollOffset = 0;
             }
-            // Scroll every 500ms for smooth animation
+            // Scroll every 500ms for smooth animation. The cycle length is
+            // title plus the 5-char " ~~~ " separator; wrapping at +4 ended
+            // the loop one character early and made the text jump at the seam.
             if (millis() - lastTitleScrollTime > 500) {
-                titleScrollOffset = (titleScrollOffset + 1) % (title.length() + 4);
-                // Reset scroll when we've shown the entire text plus " ~~~ "
-                if (titleScrollOffset > (int)(title.length() + 4)) {  // +4 for " ~~~ "
-                    titleScrollOffset = 0;
-                }
+                titleScrollOffset = (titleScrollOffset + 1) % (title.length() + 5);
                 lastTitleScrollTime = millis();
             }
             // Display scrolled text
@@ -312,7 +314,8 @@ void Display::update(bool isPlaying, const char* streamTitle, const char* stream
             printAt("CubeRadio", 0, updateLayout[displayType][0], 'c');
             lineStream = 1;
         }
-        // Display current stream name (second line) or selected playlist item if none selected
+        // Display current stream name (or the selected playlist item, which
+        // the caller passes in streamName when nothing is playing)
         if (strlen(streamName) > 0) {
             String currentStream = String(streamName);
             if (currentStream.length() > 16) {
@@ -321,17 +324,7 @@ void Display::update(bool isPlaying, const char* streamTitle, const char* stream
                 printAt(currentStream, 0, updateLayout[displayType][lineStream], 'l');
             }
         } else {
-            // Show the currently selected playlist item (passed in streamName parameter)
-            if (strlen(streamName) > 0) {
-                String selectedStream = String(streamName);
-                if (selectedStream.length() > 16) {
-                    printAt(selectedStream.substring(0, 16), 0, updateLayout[displayType][lineStream], 'l');
-                } else {
-                    printAt(selectedStream, 0, updateLayout[displayType][lineStream], 'l');
-                }
-            } else {
-                printAt("No stream", 0, updateLayout[displayType][lineStream], 'c');
-            }
+            printAt("No stream", 0, updateLayout[displayType][lineStream], 'c');
         }
         // Display volume on third line (only for displays with sufficient height)
         if (updateLayout[displayType][2] > 0) {
@@ -449,6 +442,11 @@ bool Display::isOn() const {
  */
 void Display::handleTimeout(bool isPlaying, unsigned long currentTime) {
     extern Config config;
+    // A timeout of 0 means "never turn off" — without this guard the display
+    // blanked on the first loop tick after playback stopped
+    if (config.display_timeout <= 0) {
+        return;
+    }
     const unsigned long DISPLAY_TIMEOUT = config.display_timeout * 1000; // Convert seconds to milliseconds
     // Handle potential millis() overflow by resetting activity time
     if (currentTime < lastActivityTime) {
